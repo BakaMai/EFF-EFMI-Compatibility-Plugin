@@ -1,5 +1,6 @@
 @echo off
 setlocal enabledelayedexpansion
+pushd "%~dp0"
 
 :: Supports either MSVC (cl.exe) or Zig/Clang/MinGW
 where cl >nul 2>nul

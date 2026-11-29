@@ -4,6 +4,14 @@
 #include <string.h>
 #include <ctype.h>
 
+// LOD0 Lock Modes:
+//   0 = Off (Default: vanilla distance-based LOD)
+//   1 = Character / NPC / Enemy / Weapon LOD0 only (Recommended when enabled)
+//   2 = Global All-Scene LOD0 (Characters + Terrain/Rocks/Trees/Buildings)
+#define LOD_MODE_OFF       0
+#define LOD_MODE_CHARACTER 1
+#define LOD_MODE_ALL       2
+
 typedef struct HotkeyChord {
     UINT vk;
     int  ctrl;
@@ -19,8 +27,10 @@ typedef struct HideUidConfig {
     int         hide_card_uid;
     int         hide_card_name;
     int         fix_eff_panel;
+    int         lod_mode;            // 0 = Off (default), 1 = Character/NPC, 2 = All Scene
+    int         keep_far_cloth_face; // 1 = keep far NPC/operator cloth & facial morphs active
     HotkeyChord toggle_key;
-    int         language; // 0 = zh, 1 = en
+    int         language;            // 0 = zh, 1 = en
 } HideUidConfig;
 
 typedef struct KeyNameEntry {
@@ -212,18 +222,20 @@ static void FormatHotkeyChord(const HotkeyChord* chord, char* buf, size_t bufSz)
 }
 
 static void InitDefaultConfig(HideUidConfig* cfg) {
-    cfg->hide_uid         = 1;
-    cfg->hide_ping        = 0;
-    cfg->hide_menu_uid    = 1;
-    cfg->hide_menu_name   = 0;
-    cfg->hide_card_uid    = 1;
-    cfg->hide_card_name   = 1;
-    cfg->fix_eff_panel    = 1;
-    cfg->toggle_key.vk    = VK_HOME;
-    cfg->toggle_key.ctrl  = 0;
-    cfg->toggle_key.alt   = 0;
-    cfg->toggle_key.shift = 0;
-    cfg->language         = 0; // zh
+    cfg->hide_uid            = 1;
+    cfg->hide_ping           = 0;
+    cfg->hide_menu_uid       = 1;
+    cfg->hide_menu_name      = 0;
+    cfg->hide_card_uid       = 1;
+    cfg->hide_card_name      = 1;
+    cfg->fix_eff_panel       = 1;
+    cfg->lod_mode            = LOD_MODE_OFF; // Default Off on fresh install; toggle live in HOME panel
+    cfg->keep_far_cloth_face = 1;
+    cfg->toggle_key.vk       = VK_HOME;
+    cfg->toggle_key.ctrl     = 0;
+    cfg->toggle_key.alt      = 0;
+    cfg->toggle_key.shift    = 0;
+    cfg->language            = 0; // zh
 }
 
 static int ParseBoolValue(const char* val, int fallback) {
@@ -239,18 +251,37 @@ static int ParseBoolValue(const char* val, int fallback) {
     return fallback;
 }
 
+static int ParseLodModeValue(const char* val, int fallback) {
+    if (!val || !*val) return fallback;
+    if (strcmp(val, "0") == 0 || _stricmp(val, "off") == 0 || _stricmp(val, "false") == 0) {
+        return LOD_MODE_OFF;
+    }
+    if (strcmp(val, "1") == 0 || _stricmp(val, "character") == 0 || _stricmp(val, "char") == 0) {
+        return LOD_MODE_CHARACTER;
+    }
+    if (strcmp(val, "2") == 0 || _stricmp(val, "all") == 0 || _stricmp(val, "global") == 0) {
+        return LOD_MODE_ALL;
+    }
+    return fallback;
+}
+
 static int SaveHideUidConfig(const wchar_t* path, const HideUidConfig* cfg) {
     if (!path || !cfg) return 0;
 
     char keyText[64];
     FormatHotkeyChord(&cfg->toggle_key, keyText, sizeof(keyText));
 
-    char buf[2048];
+    int clampedLod = cfg->lod_mode;
+    if (clampedLod < LOD_MODE_OFF || clampedLod > LOD_MODE_ALL) {
+        clampedLod = LOD_MODE_OFF;
+    }
+
+    char buf[3072];
     int n = snprintf(
         buf, sizeof(buf),
         "; ============================================================================\r\n"
-        "; EFF-EFMI-Compatibility-Plugin (Hide UID + GUI Control Panel)\r\n"
-        "; 1 = 开启隐藏, 0 = 保留显示 | 游戏内按 %s 可随时呼出图形开关面板实时调整\r\n"
+        "; EFF-EFMI-Compatibility-Plugin v1.3.0 (DX11 Bridge + Hide UID + Force LOD0)\r\n"
+        "; 游戏内按 %s 可随时呼出图形控制面板实时调整所有功能\r\n"
         "; ============================================================================\r\n"
         "\r\n"
         "[gui]\r\n"
@@ -259,8 +290,17 @@ static int SaveHideUidConfig(const wchar_t* path, const HideUidConfig* cfg) {
         "; 面板界面语言: zh (中文) / en (English)\r\n"
         "language=%s\r\n"
         "\r\n"
+        "[lod]\r\n"
+        "; 远距高模 LOD0 锁定模式 (彻底解决 DX11+EFMI 拉远变低模 / LOD2 角色凭空消失):\r\n"
+        ";   0 = 关闭 (默认，保持游戏原生距离 LOD)\r\n"
+        ";   1 = 仅角色/干员/NPC/敌人/武器锁死 LOD0 (推荐：全距离满血高模，场景保持正常帧率)\r\n"
+        ";   2 = 全局超清 LOD0 (角色 + 远景山石/草木/建筑全部强制最高精度)\r\n"
+        "lod_mode=%d\r\n"
+        "; 开启 LOD0 锁定时，保持远处干员/NPC 裙摆发丝物理与面部表情常驻 (1 = 开启, 0 = 仅锁网格骨骼)\r\n"
+        "keep_far_cloth_face=%d\r\n"
+        "\r\n"
         "[uid]\r\n"
-        "; 水印 (右下角常驻)\r\n"
+        "; 水印 (右下角常驻, 1 = 隐藏, 0 = 显示)\r\n"
         "hide_uid=%d\r\n"
         "hide_ping=%d\r\n"
         "\r\n"
@@ -278,6 +318,8 @@ static int SaveHideUidConfig(const wchar_t* path, const HideUidConfig* cfg) {
         keyText,
         keyText,
         cfg->language == 1 ? "en" : "zh",
+        clampedLod,
+        cfg->keep_far_cloth_face ? 1 : 0,
         cfg->hide_uid ? 1 : 0,
         cfg->hide_ping ? 1 : 0,
         cfg->hide_menu_uid ? 1 : 0,
@@ -331,6 +373,7 @@ static int LoadHideUidConfig(const wchar_t* path, HideUidConfig* cfg) {
     if (!f) return 0;
 
     int sawToggleKey = 0;
+    int sawLodMode   = 0;
     char line[512];
     int lineNo = 0;
     while (fgets(line, sizeof(line), f)) {
@@ -359,6 +402,14 @@ static int LoadHideUidConfig(const wchar_t* path, HideUidConfig* cfg) {
             key[--klen] = '\0';
         }
         while (*val == ' ' || *val == '\t') val++;
+        char* semi = strchr(val, ';');
+        if (semi) {
+            *semi = '\0';
+            size_t vlen = strlen(val);
+            while (vlen > 0 && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t')) {
+                val[--vlen] = '\0';
+            }
+        }
 
         if (_stricmp(key, "hide_uid") == 0) {
             cfg->hide_uid = ParseBoolValue(val, cfg->hide_uid);
@@ -374,6 +425,11 @@ static int LoadHideUidConfig(const wchar_t* path, HideUidConfig* cfg) {
             cfg->hide_card_name = ParseBoolValue(val, cfg->hide_card_name);
         } else if (_stricmp(key, "fix_eff_panel") == 0) {
             cfg->fix_eff_panel = ParseBoolValue(val, cfg->fix_eff_panel);
+        } else if (_stricmp(key, "lod_mode") == 0 || _stricmp(key, "mode") == 0) {
+            cfg->lod_mode = ParseLodModeValue(val, cfg->lod_mode);
+            sawLodMode = 1;
+        } else if (_stricmp(key, "keep_far_cloth_face") == 0) {
+            cfg->keep_far_cloth_face = ParseBoolValue(val, cfg->keep_far_cloth_face);
         } else if (_stricmp(key, "toggle_key") == 0 || _stricmp(key, "gui_key") == 0) {
             ParseHotkeyChord(val, &cfg->toggle_key);
             sawToggleKey = 1;
@@ -385,8 +441,8 @@ static int LoadHideUidConfig(const wchar_t* path, HideUidConfig* cfg) {
 
     fclose(f);
 
-    // Seamless upgrade: if upgrading from v1.1.0 INI without [gui], persist new keys cleanly
-    if (!sawToggleKey) {
+    // Seamless upgrade: if upgrading from v1.1.0 / v1.2.x INI, persist newly added sections cleanly
+    if (!sawToggleKey || !sawLodMode) {
         SaveHideUidConfig(path, cfg);
     }
     return 1;

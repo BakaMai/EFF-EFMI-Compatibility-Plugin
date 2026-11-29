@@ -1,9 +1,9 @@
 // ============================================================================
-// EFF-EFMI-Compatibility-Plugin (hide_uid.c) v1.2.2
+// EFF-EFMI-Compatibility-Plugin (hide_uid.c) v1.3.0
 // https://github.com/BakaMai/EFF-EFMI-Compatibility-Plugin
 // ============================================================================
-// Coexistence bridge & live-toggle UID/Name hider for Arknights: Endfield
-// running DX11 + EFMI (XXMI / 3DMigoto) + EFF simultaneously:
+// Coexistence bridge, live UID/Name hider & engine-level Force LOD0 locker for
+// Arknights: Endfield running DX11 + EFMI (XXMI / 3DMigoto) + EFF:
 //   1) Fixes EFF's [Ins] popup control panel crash (0xC0000005 in dcomp.dll
 //      SetContent caused by 3DMigoto wrapping CreateSwapChainForComposition as
 //      HackerSwapChain) by isolating eff.dll's dedicated UI thread via
@@ -11,11 +11,12 @@
 //   2) Protects 3DMigoto's res_width / res_height from being overwritten by
 //      EFF's 604x640 DirectComposition SwapChain, preventing in-game Mod GUI
 //      menus from blowing up in scale.
-//   3) Provides a 3-layer IL2CPP UID / Name hider with a pure Win32 + DWM + GDI
-//      [HOME] GUI control panel (zero DX11, zero SwapChain, zero WndProc hook)
-//      hardened for marathon 24h+ sessions (strict main-thread lock-free hooks,
-//      weak GCHandles, hardware SEH / VirtualQuery page validation, and zero
-//      steady-state GC allocations).
+//   3) Provides a 3-layer engine-level Force LOD0 locker (Off / Character & NPC
+//      Only / Global All-Scene Ultra + distant BeyondCloth & facial morph keepalive)
+//      to eliminate EFMI distant low-poly downgrades and LOD2 character vanishing.
+//   4) Provides a 3-layer IL2CPP UID / Name hider with a unified single-page
+//      pure Win32 + DWM + GDI [HOME] GUI control panel (zero DX11, zero SwapChain,
+//      zero WndProc hook) hardened for marathon 24h+ sessions.
 // ============================================================================
 
 #define _CRT_SECURE_NO_WARNINGS
@@ -101,8 +102,8 @@ static void InitModulePaths(HMODULE hMod) {
 
 static AP_PluginInfo g_pluginInfo = {
     APPLEPIE_PLUGIN_API_VERSION,
-    "EFF-EFMI Compatibility & Hide UID",
-    "3-layer UID/Card hider with live GUI panel + EFF/3DMigoto Ins panel fix",
+    "EFF-EFMI Compatibility, UID Hider & Force LOD0",
+    "DX11 EFF/3DMigoto bridge + live UID/Card hider + 3-mode Force LOD0 control panel",
     "plugin\\hide_uid.ini",
     0
 };
@@ -129,7 +130,10 @@ IL2CPP_DECL(void*,       il2cpp_class_get_parent, void*);
 IL2CPP_DECL(void*,       il2cpp_class_get_method_from_name, void*, const char*, int);
 IL2CPP_DECL(uint32_t,    il2cpp_method_get_flags, void*, uint32_t*);
 IL2CPP_DECL(void*,       il2cpp_class_get_field_from_name, void*, const char*);
+IL2CPP_DECL(void*,       il2cpp_class_get_fields, void*, void**);
+IL2CPP_DECL(const char*, il2cpp_field_get_name, void*);
 IL2CPP_DECL(size_t,      il2cpp_field_get_offset, void*);
+IL2CPP_DECL(void,        il2cpp_field_static_get_value, void*, void*);
 IL2CPP_DECL(void*,       il2cpp_runtime_invoke, void*, void*, void**, void**);
 IL2CPP_DECL(void*,       il2cpp_object_unbox, void*);
 IL2CPP_DECL(void*,       il2cpp_string_new, const char*);
@@ -171,16 +175,21 @@ static size_t g_offsetMaxVisibleCharacters             = (size_t)-1;
 static size_t g_offsetHavePropertiesChanged            = (size_t)-1;
 
 // Active config flags (shared with gui_panel.h via atomic InterlockedExchange)
-volatile LONG g_uidHidden      = 1;
-volatile LONG g_pingHidden     = 0;
-volatile LONG g_menuUidHidden  = 1;
-volatile LONG g_menuNameHidden = 0;
-volatile LONG g_cardUidHidden  = 1;
-volatile LONG g_cardNameHidden = 1;
-volatile LONG g_fixEffPanel    = 1;
+volatile LONG g_uidHidden        = 1;
+volatile LONG g_pingHidden       = 0;
+volatile LONG g_menuUidHidden    = 1;
+volatile LONG g_menuNameHidden   = 0;
+volatile LONG g_cardUidHidden    = 1;
+volatile LONG g_cardNameHidden   = 1;
+volatile LONG g_fixEffPanel      = 1;
+volatile LONG g_lodMode          = LOD_MODE_OFF;
+volatile LONG g_keepFarClothFace = 1;
 
 static volatile LONG g_configRevision     = 1;
 static LONG          g_appliedRevision    = 0;
+static volatile LONG g_lodRevision        = 1;
+static LONG          g_appliedLodRevision = 0;
+static int           g_lodHooksArmed      = 0;
 static int           g_watermarkSynced    = 0;
 static int           g_generateMeshHooked = 0;
 
@@ -227,9 +236,10 @@ static ULONGLONG         g_nextWindowCheckTick     = 0;
 
 // Per-stage TLS bitmask guards (separate bits so PumpMainThreadSync -> ForceMeshUpdate
 // NEVER blocks hkGenerateTextMesh from applying m_maxVisibleCharacters!)
-#define TLS_BIT_PUMP     0x1u
-#define TLS_BIT_GENMESH  0x2u
-#define TLS_BIT_SETTEXT  0x4u
+#define TLS_BIT_PUMP          0x1u
+#define TLS_BIT_GENMESH       0x2u
+#define TLS_BIT_SETTEXT       0x4u
+#define TLS_BIT_LOD_INTERNAL  0x8u
 
 static DWORD g_tlsReentrySlot = TLS_OUT_OF_INDEXES;
 
@@ -248,6 +258,7 @@ static void SetThreadHookBit(uintptr_t bit, int active) {
 
 static void OnPanelConfigChanged(void) {
     InterlockedIncrement(&g_configRevision);
+    InterlockedIncrement(&g_lodRevision);
     if (g_saveLockReady) {
         EnterCriticalSection(&g_saveIniLock);
         HideUidConfig snap;
@@ -257,7 +268,8 @@ static void OnPanelConfigChanged(void) {
 
         char hkBuf[64];
         FormatHotkeyChord(&snap.toggle_key, hkBuf, sizeof(hkBuf));
-        Log("[GUI] Config updated -> uid=%d ping=%d menu_uid=%d menu_name=%d card_uid=%d card_name=%d key=%s lang=%s",
+        Log("[GUI] Config updated -> lod=%d cloth=%d uid=%d ping=%d menu_uid=%d menu_name=%d card_uid=%d card_name=%d key=%s lang=%s",
+            snap.lod_mode, snap.keep_far_cloth_face,
             snap.hide_uid, snap.hide_ping, snap.hide_menu_uid, snap.hide_menu_name,
             snap.hide_card_uid, snap.hide_card_name, hkBuf, snap.language ? "en" : "zh");
     }
@@ -1118,6 +1130,448 @@ static int AreSyncedWatermarkHandlesAlive(void) {
     return 1;
 }
 
+// ============================================================================
+// 3-Layer Engine Force LOD0 Subsystem (Strictly Main-Thread Gated, Lock-Free)
+// ============================================================================
+
+#define HG_FORCE_LOD0_DISTANCE_BIAS 1.0e-7f
+#define LOD_TRACK_RING_SIZE         256
+
+typedef void    (*tLodVoidInstance)(void* self, const void* methodInfo);
+typedef uint8_t (*tLodBoolInstance)(void* self, const void* methodInfo);
+typedef void    (*tLodForceSetLod)(void* self, int32_t index, const void* methodInfo);
+typedef void    (*tLodSyncSetting)(void* self, void* lodGroup, const void* methodInfo);
+typedef void*   (*tLodStaticGetObj)(const void* methodInfo);
+typedef float   (*tLodStaticGetFloat)(const void* methodInfo);
+typedef void    (*tLodStaticSetFloat)(float val, const void* methodInfo);
+typedef int32_t (*tLodStaticGetInt)(const void* methodInfo);
+typedef void    (*tLodStaticSetInt)(int32_t val, const void* methodInfo);
+typedef void    (*tLodSetArtTagBias)(int32_t artTag, float lodBias, const void* methodInfo);
+
+typedef struct LodWeakRing {
+    uint32_t handles[LOD_TRACK_RING_SIZE];
+    size_t   cursor;
+} LodWeakRing;
+
+static LodWeakRing        g_lodRingModelComp         = {{0}, 0};
+static LodWeakRing        g_lodRingViewPart          = {{0}, 0};
+static LodWeakRing        g_lodRingNpcAvatar         = {{0}, 0};
+
+static void*              g_miGetCurrentPipeline     = NULL;
+static tLodStaticGetObj   g_fnGetCurrentPipeline     = NULL;
+static void*              g_miEnableForceLOD0        = NULL;
+static tLodVoidInstance   g_fnEnableForceLOD0        = NULL;
+static void*              g_miDisableForceLOD0       = NULL;
+static tLodVoidInstance   g_fnDisableForceLOD0       = NULL;
+static void*              g_miSetArtTagLODBias       = NULL;
+static tLodSetArtTagBias  g_fnSetArtTagLODBias       = NULL;
+static void*              g_miSetParentLODBias       = NULL;
+static tLodStaticSetFloat g_fnSetParentLODBias       = NULL;
+
+static void*              g_miQualityGetLodBias      = NULL;
+static tLodStaticGetFloat g_fnQualityGetLodBias      = NULL;
+static void*              g_miQualitySetLodBias      = NULL;
+static tLodStaticSetFloat g_fnQualitySetLodBias      = NULL;
+static void*              g_miQualityGetMaxLod       = NULL;
+static tLodStaticGetInt   g_fnQualityGetMaxLod       = NULL;
+static void*              g_miQualitySetMaxLod       = NULL;
+static tLodStaticSetInt   g_fnQualitySetMaxLod       = NULL;
+
+static void*              g_miLodGroupForceLOD       = NULL;
+static tLodForceSetLod    g_fnLodGroupForceLOD       = NULL;
+static void*              g_miNpcLodGetIsCulled      = NULL;
+static tLodBoolInstance   g_fnNpcLodGetIsCulled      = NULL;
+static void*              g_miNpcLodGetIsLoaded      = NULL;
+static tLodBoolInstance   g_fnNpcLodGetIsLoaded      = NULL;
+
+static void*              g_miCheckGlobalSetting     = NULL;
+static tLodBoolInstance   g_origCheckGlobalSetting   = NULL;
+static void*              g_miRegisterArtTagBias     = NULL;
+static tLodVoidInstance   g_origRegisterArtTagBias   = NULL;
+
+static void*              g_miModelOnLoaded          = NULL;
+static tLodVoidInstance   g_origModelOnLoaded        = NULL;
+static void*              g_miModelForceSetLod       = NULL;
+static tLodForceSetLod    g_origModelForceSetLod     = NULL;
+
+static void*              g_miPartRecoverVis         = NULL;
+static tLodVoidInstance   g_origPartRecoverVis       = NULL;
+static void*              g_miPartForceSetLod        = NULL;
+static tLodForceSetLod    g_origPartForceSetLod      = NULL;
+
+static void*              g_miNpcSetUpLodCfg         = NULL;
+static tLodVoidInstance   g_origNpcSetUpLodCfg       = NULL;
+static void*              g_miNpcSyncLodSetting      = NULL;
+static tLodSyncSetting    g_origNpcSyncLodSetting    = NULL;
+static void*              g_miNpcForceSetLod         = NULL;
+static tLodForceSetLod    g_origNpcForceSetLod       = NULL;
+static void*              g_miCrowdCompForceSetLod   = NULL;
+static tLodForceSetLod    g_origCrowdCompForceSetLod = NULL;
+static void*              g_miCanUpdateCloth         = NULL;
+static tLodBoolInstance   g_origCanUpdateCloth       = NULL;
+static void*              g_miCanUpdateFace          = NULL;
+static tLodBoolInstance   g_origCanUpdateFace        = NULL;
+
+static int32_t            g_charArtTags[16]          = { 9, 10, 11, 12, 13, 14, 23, 30, 31 };
+static size_t             g_charArtTagCount          = 9;
+static int                g_savedQualityValid        = 0;
+static float              g_savedQualityLodBias      = 1.0f;
+static int32_t            g_savedQualityMaxLod       = 0;
+static void*              g_lastSeenPipeline         = NULL;
+static int                g_lodEverActivated         = 0;
+static uint64_t           g_lockedModelCount         = 0;
+static uint64_t           g_lockedNpcCount           = 0;
+
+static int IsManagedObjectAlive(const void* obj) {
+    if (!obj) return 0;
+    uintptr_t klassPtr = 0;
+    if (!SafeReadPtr(obj, &klassPtr) || !IsValidUserPtr((const void*)klassPtr, sizeof(void*))) {
+        return 0;
+    }
+    return 1;
+}
+
+static void TrackLodObjectOnMainThread(LodWeakRing* ring, void* obj) {
+    if (!obj || !p_il2cpp_gchandle_new_weakref || !p_il2cpp_gchandle_get_target) return;
+
+    size_t emptySlot = (size_t)-1;
+    for (size_t i = 0; i < LOD_TRACK_RING_SIZE; i++) {
+        uint32_t h = ring->handles[i];
+        if (!h) {
+            if (emptySlot == (size_t)-1) emptySlot = i;
+            continue;
+        }
+        void* target = GetGcHandleTarget(h);
+        if (!target) {
+            FreeGcHandleSafe(&ring->handles[i]);
+            if (emptySlot == (size_t)-1) emptySlot = i;
+        } else if (target == obj) {
+            return;
+        }
+    }
+
+    size_t slot = (emptySlot != (size_t)-1) ? emptySlot : (ring->cursor++ % LOD_TRACK_RING_SIZE);
+    FreeGcHandleSafe(&ring->handles[slot]);
+    ring->handles[slot] = NewWeakGcHandle(obj);
+}
+
+static void CallForceSetLodInternal(tLodForceSetLod fn, void* obj, int32_t index, const void* mi) {
+    if (!fn || !IsManagedObjectAlive(obj)) return;
+    SetThreadHookBit(TLS_BIT_LOD_INTERNAL, 1);
+    fn(obj, index, mi);
+    SetThreadHookBit(TLS_BIT_LOD_INTERNAL, 0);
+}
+
+static void ApplyLodPipelineBiasForMode(void* pipeline, int mode) {
+    if (g_hookDisabled) return;
+
+    if (!pipeline && g_fnGetCurrentPipeline) {
+        pipeline = g_fnGetCurrentPipeline(g_miGetCurrentPipeline);
+    }
+
+    SetThreadHookBit(TLS_BIT_LOD_INTERNAL, 1);
+
+    if (mode == LOD_MODE_ALL) {
+        if (!g_savedQualityValid && g_fnQualityGetLodBias && g_fnQualityGetMaxLod) {
+            g_savedQualityLodBias = g_fnQualityGetLodBias(g_miQualityGetLodBias);
+            g_savedQualityMaxLod  = g_fnQualityGetMaxLod(g_miQualityGetMaxLod);
+            g_savedQualityValid   = 1;
+        }
+        if (pipeline && g_fnEnableForceLOD0) {
+            g_fnEnableForceLOD0(pipeline, g_miEnableForceLOD0);
+        } else if (g_fnSetParentLODBias && g_fnSetArtTagLODBias) {
+            g_fnSetParentLODBias(HG_FORCE_LOD0_DISTANCE_BIAS, g_miSetParentLODBias);
+            for (int32_t t = 0; t < 35; t++) {
+                g_fnSetArtTagLODBias(t, HG_FORCE_LOD0_DISTANCE_BIAS, g_miSetArtTagLODBias);
+            }
+        }
+        if (g_fnQualitySetMaxLod)  g_fnQualitySetMaxLod(0, g_miQualitySetMaxLod);
+        if (g_fnQualitySetLodBias) g_fnQualitySetLodBias(10000.0f, g_miQualitySetLodBias);
+    } else if (mode == LOD_MODE_CHARACTER) {
+        if (pipeline && g_origRegisterArtTagBias) {
+            g_origRegisterArtTagBias(pipeline, g_miRegisterArtTagBias);
+        } else if (pipeline && g_fnDisableForceLOD0) {
+            g_fnDisableForceLOD0(pipeline, g_miDisableForceLOD0);
+        }
+        if (g_savedQualityValid) {
+            if (g_fnQualitySetMaxLod)  g_fnQualitySetMaxLod(g_savedQualityMaxLod, g_miQualitySetMaxLod);
+            if (g_fnQualitySetLodBias) g_fnQualitySetLodBias(g_savedQualityLodBias, g_miQualitySetLodBias);
+        }
+        if (g_fnSetArtTagLODBias) {
+            for (size_t i = 0; i < g_charArtTagCount; i++) {
+                g_fnSetArtTagLODBias(g_charArtTags[i], HG_FORCE_LOD0_DISTANCE_BIAS, g_miSetArtTagLODBias);
+            }
+        }
+    } else {
+        if (pipeline && g_origRegisterArtTagBias) {
+            g_origRegisterArtTagBias(pipeline, g_miRegisterArtTagBias);
+        } else if (pipeline && g_fnDisableForceLOD0) {
+            g_fnDisableForceLOD0(pipeline, g_miDisableForceLOD0);
+        }
+        if (g_savedQualityValid) {
+            if (g_fnQualitySetMaxLod)  g_fnQualitySetMaxLod(g_savedQualityMaxLod, g_miQualitySetMaxLod);
+            if (g_fnQualitySetLodBias) g_fnQualitySetLodBias(g_savedQualityLodBias, g_miQualitySetLodBias);
+        }
+    }
+
+    SetThreadHookBit(TLS_BIT_LOD_INTERNAL, 0);
+}
+
+static size_t RefreshLodRing(LodWeakRing* ring, tLodForceSetLod fn, const void* mi, int32_t targetLod) {
+    if (!fn || !p_il2cpp_gchandle_get_target) return 0;
+    size_t count = 0;
+    for (size_t i = 0; i < LOD_TRACK_RING_SIZE; i++) {
+        uint32_t h = ring->handles[i];
+        if (!h) continue;
+        void* obj = GetGcHandleTarget(h);
+        if (!IsManagedObjectAlive(obj)) {
+            FreeGcHandleSafe(&ring->handles[i]);
+            continue;
+        }
+        CallForceSetLodInternal(fn, obj, targetLod, mi);
+        count++;
+    }
+    return count;
+}
+
+static void SyncLodStateOnMainThread(void* pipelineHint) {
+    if (g_hookDisabled || !g_lodHooksArmed) return;
+
+    int mode = GetClampedLodMode();
+    LONG targetRev = g_lodRevision;
+
+    // Zero-touch fast path when LOD0 stays Off since startup
+    if (mode == LOD_MODE_OFF && !g_lodEverActivated) {
+        g_appliedLodRevision = targetRev;
+        return;
+    }
+
+    void* pipe = pipelineHint;
+    if (!pipe && g_fnGetCurrentPipeline) {
+        pipe = g_fnGetCurrentPipeline(g_miGetCurrentPipeline);
+    }
+
+    int pipelineChanged = (mode != LOD_MODE_OFF && pipe != NULL && pipe != g_lastSeenPipeline);
+    if (g_appliedLodRevision == targetRev && !pipelineChanged) {
+        return;
+    }
+
+    g_appliedLodRevision = targetRev;
+    if (pipe) g_lastSeenPipeline = pipe;
+    if (mode != LOD_MODE_OFF) g_lodEverActivated = 1;
+
+    ApplyLodPipelineBiasForMode(pipe, mode);
+
+    int32_t targetLod = (mode != LOD_MODE_OFF) ? 0 : -1;
+    size_t nModels = RefreshLodRing(&g_lodRingModelComp, g_origModelForceSetLod, g_miModelForceSetLod, targetLod);
+    size_t nParts  = RefreshLodRing(&g_lodRingViewPart,  g_origPartForceSetLod,  g_miPartForceSetLod,  targetLod);
+    size_t nNpcs   = RefreshLodRing(&g_lodRingNpcAvatar, g_origNpcForceSetLod,   g_miNpcForceSetLod,   targetLod);
+
+    Log("[LOD0] Applied mode=%d (clothFace=%d, pipeline=%p) | Refreshed live: %zu models, %zu parts, %zu NPCs",
+        mode, (int)g_keepFarClothFace, pipe, nModels, nParts, nNpcs);
+}
+
+static uint8_t hkCheckGlobalSetting(void* self, const void* methodInfo) {
+    uint8_t ret = g_origCheckGlobalSetting ? g_origCheckGlobalSetting(self, methodInfo) : 1;
+    if (!g_hookDisabled && g_mainThreadId != 0 && GetCurrentThreadId() == g_mainThreadId) {
+        SyncLodStateOnMainThread(self);
+    }
+    return ret;
+}
+
+static void hkRegisterArtTagLODBias(void* self, const void* methodInfo) {
+    if (g_origRegisterArtTagBias) {
+        g_origRegisterArtTagBias(self, methodInfo);
+    }
+    if (g_hookDisabled || g_mainThreadId == 0 || GetCurrentThreadId() != g_mainThreadId) return;
+    if (GetThreadHookMask() & TLS_BIT_LOD_INTERNAL) return;
+
+    int mode = GetClampedLodMode();
+    if (mode != LOD_MODE_OFF) {
+        g_lodEverActivated = 1;
+        ApplyLodPipelineBiasForMode(self, mode);
+        Log("[LOD0] Re-applied mode=%d after game RegisterArtTagLODBias", mode);
+    }
+}
+
+static void hkModelOnLoaded(void* self, const void* methodInfo) {
+    if (g_origModelOnLoaded) g_origModelOnLoaded(self, methodInfo);
+    if (g_hookDisabled || g_mainThreadId == 0 || GetCurrentThreadId() != g_mainThreadId || !self) return;
+
+    TrackLodObjectOnMainThread(&g_lodRingModelComp, self);
+    if (GetClampedLodMode() != LOD_MODE_OFF && g_origModelForceSetLod) {
+        g_lodEverActivated = 1;
+        CallForceSetLodInternal(g_origModelForceSetLod, self, 0, g_miModelForceSetLod);
+        uint64_t c = ++g_lockedModelCount;
+        if (c <= 5 || (c % 50) == 0) {
+            Log("[LOD0] Locked BaseModelComponent %p -> LOD0 (total=%llu)", self, (unsigned long long)c);
+        }
+    }
+}
+
+static void hkModelForceSetLod(void* self, int32_t index, const void* methodInfo) {
+    if (!g_hookDisabled && g_mainThreadId != 0 && GetCurrentThreadId() == g_mainThreadId && self) {
+        TrackLodObjectOnMainThread(&g_lodRingModelComp, self);
+        if (!(GetThreadHookMask() & TLS_BIT_LOD_INTERNAL) && GetClampedLodMode() != LOD_MODE_OFF) {
+            index = 0;
+        }
+    }
+    if (g_origModelForceSetLod) g_origModelForceSetLod(self, index, methodInfo);
+}
+
+static void hkPartRecoverVis(void* self, const void* methodInfo) {
+    if (g_origPartRecoverVis) g_origPartRecoverVis(self, methodInfo);
+    if (g_hookDisabled || g_mainThreadId == 0 || GetCurrentThreadId() != g_mainThreadId || !self) return;
+
+    TrackLodObjectOnMainThread(&g_lodRingViewPart, self);
+    if (GetClampedLodMode() != LOD_MODE_OFF && g_origPartForceSetLod) {
+        g_lodEverActivated = 1;
+        CallForceSetLodInternal(g_origPartForceSetLod, self, 0, g_miPartForceSetLod);
+    }
+}
+
+static void hkPartForceSetLod(void* self, int32_t index, const void* methodInfo) {
+    if (!g_hookDisabled && g_mainThreadId != 0 && GetCurrentThreadId() == g_mainThreadId && self) {
+        TrackLodObjectOnMainThread(&g_lodRingViewPart, self);
+        if (!(GetThreadHookMask() & TLS_BIT_LOD_INTERNAL) && GetClampedLodMode() != LOD_MODE_OFF) {
+            index = 0;
+        }
+    }
+    if (g_origPartForceSetLod) g_origPartForceSetLod(self, index, methodInfo);
+}
+
+static void hkNpcSetUpLodCfg(void* self, const void* methodInfo) {
+    if (g_origNpcSetUpLodCfg) g_origNpcSetUpLodCfg(self, methodInfo);
+    if (g_hookDisabled || g_mainThreadId == 0 || GetCurrentThreadId() != g_mainThreadId || !self) return;
+
+    TrackLodObjectOnMainThread(&g_lodRingNpcAvatar, self);
+    if (GetClampedLodMode() != LOD_MODE_OFF && g_origNpcForceSetLod) {
+        g_lodEverActivated = 1;
+        CallForceSetLodInternal(g_origNpcForceSetLod, self, 0, g_miNpcForceSetLod);
+        uint64_t c = ++g_lockedNpcCount;
+        if (c <= 5 || (c % 50) == 0) {
+            Log("[LOD0] Locked NPCAvatar %p -> LOD0 (total=%llu)", self, (unsigned long long)c);
+        }
+    }
+}
+
+static void hkNpcSyncLodSetting(void* self, void* lodGroup, const void* methodInfo) {
+    if (g_origNpcSyncLodSetting) g_origNpcSyncLodSetting(self, lodGroup, methodInfo);
+    if (g_hookDisabled || g_mainThreadId == 0 || GetCurrentThreadId() != g_mainThreadId || !self) return;
+
+    TrackLodObjectOnMainThread(&g_lodRingNpcAvatar, self);
+    if (GetClampedLodMode() != LOD_MODE_OFF) {
+        g_lodEverActivated = 1;
+        if (lodGroup && g_fnLodGroupForceLOD && IsUnityObjectAlive(lodGroup)) {
+            g_fnLodGroupForceLOD(lodGroup, 0, g_miLodGroupForceLOD);
+        }
+        if (g_origNpcForceSetLod) {
+            CallForceSetLodInternal(g_origNpcForceSetLod, self, 0, g_miNpcForceSetLod);
+        }
+    }
+}
+
+static void hkNpcForceSetLod(void* self, int32_t index, const void* methodInfo) {
+    if (!g_hookDisabled && g_mainThreadId != 0 && GetCurrentThreadId() == g_mainThreadId && self) {
+        TrackLodObjectOnMainThread(&g_lodRingNpcAvatar, self);
+        if (!(GetThreadHookMask() & TLS_BIT_LOD_INTERNAL) && GetClampedLodMode() != LOD_MODE_OFF) {
+            index = 0;
+        }
+    }
+    if (g_origNpcForceSetLod) g_origNpcForceSetLod(self, index, methodInfo);
+}
+
+static void hkCrowdCompForceSetLod(void* self, int32_t index, const void* methodInfo) {
+    if (!g_hookDisabled && g_mainThreadId != 0 && GetCurrentThreadId() == g_mainThreadId && self) {
+        if (!(GetThreadHookMask() & TLS_BIT_LOD_INTERNAL) && GetClampedLodMode() != LOD_MODE_OFF) {
+            index = 0;
+        }
+    }
+    if (g_origCrowdCompForceSetLod) g_origCrowdCompForceSetLod(self, index, methodInfo);
+}
+
+static uint8_t hkCanUpdateCloth(void* self, const void* methodInfo) {
+    uint8_t ret = g_origCanUpdateCloth ? g_origCanUpdateCloth(self, methodInfo) : 0;
+    if (!ret && !g_hookDisabled && g_mainThreadId != 0 && GetCurrentThreadId() == g_mainThreadId &&
+        self && GetClampedLodMode() != LOD_MODE_OFF && g_keepFarClothFace) {
+        if (g_fnNpcLodGetIsCulled && g_fnNpcLodGetIsLoaded) {
+            if (!g_fnNpcLodGetIsCulled(self, g_miNpcLodGetIsCulled) &&
+                g_fnNpcLodGetIsLoaded(self, g_miNpcLodGetIsLoaded)) {
+                return 1;
+            }
+        }
+    }
+    return ret;
+}
+
+static uint8_t hkCanUpdateFace(void* self, const void* methodInfo) {
+    uint8_t ret = g_origCanUpdateFace ? g_origCanUpdateFace(self, methodInfo) : 0;
+    if (!ret && !g_hookDisabled && g_mainThreadId != 0 && GetCurrentThreadId() == g_mainThreadId &&
+        self && GetClampedLodMode() != LOD_MODE_OFF && g_keepFarClothFace) {
+        if (g_fnNpcLodGetIsCulled && g_fnNpcLodGetIsLoaded) {
+            if (!g_fnNpcLodGetIsCulled(self, g_miNpcLodGetIsCulled) &&
+                g_fnNpcLodGetIsLoaded(self, g_miNpcLodGetIsLoaded)) {
+                return 1;
+            }
+        }
+    }
+    return ret;
+}
+
+static void ResolveCharacterArtTags(void* artTagsClass) {
+    if (!artTagsClass || !p_il2cpp_class_get_fields ||
+        !p_il2cpp_field_get_name || !p_il2cpp_field_static_get_value) {
+        return;
+    }
+
+    static const char* kTargetTagNames[] = {
+        "Character",
+        "Actor",
+        "Enemy",
+        "NPC",
+        "Weapon",
+        "Animal",
+        "Cloth",
+        "SceneSkinAnimated",
+        "ShadowProxy"
+    };
+
+    int32_t resolved[16];
+    size_t count = 0;
+
+    void* iter = NULL;
+    void* field = NULL;
+    while ((field = p_il2cpp_class_get_fields(artTagsClass, &iter)) != NULL) {
+        const char* fn = p_il2cpp_field_get_name(field);
+        if (!fn) continue;
+        for (size_t i = 0; i < sizeof(kTargetTagNames) / sizeof(kTargetTagNames[0]); i++) {
+            if (strcmp(fn, kTargetTagNames[i]) == 0 && count < 16) {
+                int32_t val = -1;
+                p_il2cpp_field_static_get_value(field, &val);
+                if (val >= 0 && val < 128) {
+                    resolved[count++] = val;
+                }
+                break;
+            }
+        }
+    }
+
+    if (count > 0) {
+        memcpy(g_charArtTags, resolved, count * sizeof(int32_t));
+        g_charArtTagCount = count;
+    }
+}
+
+static int InstallLodMethodHook(const char* label, void* methodInfo, void* detour, void** outOrig) {
+    if (!methodInfo) return 0;
+    void* target = ((MethodInfoPrefix*)methodInfo)->methodPointer;
+    if (!target) return 0;
+    if (MH_CreateHook(target, detour, outOrig) != MH_OK) return 0;
+    if (MH_EnableHook(target) != MH_OK) return 0;
+    Log("[Hook] Armed %-44s @ %p", label, target);
+    return 1;
+}
+
 static void PumpMainThreadSync(void) {
     if (g_hookDisabled) return;
     if (g_mainThreadId == 0 || GetCurrentThreadId() != g_mainThreadId) return;
@@ -1126,6 +1580,10 @@ static void PumpMainThreadSync(void) {
     ULONGLONG now = GetTickCount64();
     CheckWindowHealth(now);
     if (g_hookDisabled) return;
+
+    if (g_lodHooksArmed && g_lodRevision != g_appliedLodRevision) {
+        SyncLodStateOnMainThread(NULL);
+    }
 
     LONG curRev = g_configRevision;
     int configJustChanged = (curRev != g_appliedRevision);
@@ -1213,14 +1671,18 @@ static void PumpMainThreadSync(void) {
 // ============================================================================
 
 static void hkIl2CppShutdown(void) {
-    InterlockedExchange(&g_hookDisabled, 1);
+    if (InterlockedCompareExchange(&g_hookDisabled, 1, 0) == 0) {
+        MH_DisableHook(MH_ALL_HOOKS);
+    }
     if (g_origIl2CppShutdown) {
         g_origIl2CppShutdown();
     }
 }
 
 static void hkAppQuit(void* methodInfo) {
-    InterlockedExchange(&g_hookDisabled, 1);
+    if (InterlockedCompareExchange(&g_hookDisabled, 1, 0) == 0) {
+        MH_DisableHook(MH_ALL_HOOKS);
+    }
     if (g_origAppQuit) {
         g_origAppQuit(methodInfo);
     }
@@ -1231,6 +1693,7 @@ static void hkEventSystemUpdate(void* self, void* methodInfo) {
         g_mainThreadId != 0 &&
         GetCurrentThreadId() == g_mainThreadId &&
         (g_configRevision != g_appliedRevision ||
+         g_lodRevision != g_appliedLodRevision ||
          !g_watermarkSynced ||
          GetTickCount64() >= g_nextWatermarkProbeTick)) {
         PumpMainThreadSync();
@@ -1245,6 +1708,7 @@ static void hkCanvasWillRender(void* arg0, void* arg1) {
         g_mainThreadId != 0 &&
         GetCurrentThreadId() == g_mainThreadId &&
         (g_configRevision != g_appliedRevision ||
+         g_lodRevision != g_appliedLodRevision ||
          !g_watermarkSynced ||
          GetTickCount64() >= g_nextWatermarkProbeTick)) {
         PumpMainThreadSync();
@@ -1362,6 +1826,7 @@ static BOOL CALLBACK EnumUnityWndProc(HWND hwnd, LPARAM lParam) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid != ctx->pid) return TRUE;
+    if (!IsWindowVisible(hwnd)) return TRUE;
 
     wchar_t cls[64] = {0};
     if (GetClassNameW(hwnd, cls, 63) && wcscmp(cls, L"UnityWndClass") == 0) {
@@ -1429,7 +1894,10 @@ static int ResolveIL2CppExports(void) {
     R(il2cpp_class_get_method_from_name);
     R(il2cpp_method_get_flags);
     R(il2cpp_class_get_field_from_name);
+    R(il2cpp_class_get_fields);
+    R(il2cpp_field_get_name);
     R(il2cpp_field_get_offset);
+    R(il2cpp_field_static_get_value);
     R(il2cpp_runtime_invoke);
     R(il2cpp_object_unbox);
     R(il2cpp_string_new);
@@ -1853,24 +2321,27 @@ static DWORD WINAPI InitThread(LPVOID unused) {
     g_hLogFile = CreateFileW(g_logPath, GENERIC_WRITE, FILE_SHARE_READ, NULL,
                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 
-    Log("=== EFF-EFMI-Compatibility-Plugin v1.2.2 (Marathon-Hardened Live GUI + 3DMigoto Fix) ===");
+    Log("=== EFF-EFMI-Compatibility-Plugin v1.3.0 (DX11 Bridge + Hide UID + Force LOD0) ===");
 
     HideUidConfig cfg;
     int hadIni = LoadHideUidConfig(g_iniPath, &cfg);
-    g_uidHidden      = cfg.hide_uid;
-    g_pingHidden     = cfg.hide_ping;
-    g_menuUidHidden  = cfg.hide_menu_uid;
-    g_menuNameHidden = cfg.hide_menu_name;
-    g_cardUidHidden  = cfg.hide_card_uid;
-    g_cardNameHidden = cfg.hide_card_name;
-    g_fixEffPanel    = cfg.fix_eff_panel;
+    g_uidHidden        = cfg.hide_uid;
+    g_pingHidden       = cfg.hide_ping;
+    g_menuUidHidden    = cfg.hide_menu_uid;
+    g_menuNameHidden   = cfg.hide_menu_name;
+    g_cardUidHidden    = cfg.hide_card_uid;
+    g_cardNameHidden   = cfg.hide_card_name;
+    g_fixEffPanel      = cfg.fix_eff_panel;
+    g_lodMode          = cfg.lod_mode;
+    g_keepFarClothFace = cfg.keep_far_cloth_face;
 
     InitGuiPanelState(&cfg, OnPanelConfigChanged);
 
     char hkStr[64];
     FormatHotkeyChord(&cfg.toggle_key, hkStr, sizeof(hkStr));
-    Log("[Config] %s | uid=%d ping=%d menu_uid=%d menu_name=%d card_uid=%d card_name=%d fix_eff=%d key=%s lang=%s",
+    Log("[Config] %s | lod=%d cloth=%d uid=%d ping=%d menu_uid=%d menu_name=%d card_uid=%d card_name=%d fix_eff=%d key=%s lang=%s",
         hadIni ? "Loaded hide_uid.ini" : "Generated default hide_uid.ini",
+        (int)g_lodMode, (int)g_keepFarClothFace,
         (int)g_uidHidden, (int)g_pingHidden,
         (int)g_menuUidHidden, (int)g_menuNameHidden,
         (int)g_cardUidHidden, (int)g_cardNameHidden,
@@ -1883,13 +2354,13 @@ static DWORD WINAPI InitThread(LPVOID unused) {
     TryInstallEffPanelFix();
 
     DWORD resolvedMainTid = 0;
-    for (int attempt = 1; attempt <= 180 && !g_hookDisabled; attempt++) {
+    for (int attempt = 1; attempt <= 240 && !g_hookDisabled; attempt++) {
         TryInstallEffPanelFix();
         HWND wnd = FindOwnUnityWindow();
         if (wnd && ResolveIL2CppExports()) {
             g_gameHwnd = wnd;
             resolvedMainTid = GetWindowThreadProcessId(wnd, NULL);
-            Log("[IL2CPP] Ready after %d attempts (hwnd=%p, mainTid=%lu, weakRefApi=%d)",
+            Log("[IL2CPP] Visible UnityWndClass ready after %d attempts (hwnd=%p, mainTid=%lu, weakRefApi=%d)",
                 attempt, (void*)g_gameHwnd, (unsigned long)resolvedMainTid,
                 p_il2cpp_gchandle_new_weakref != NULL ? 1 : 0);
             break;
@@ -1901,6 +2372,15 @@ static DWORD WINAPI InitThread(LPVOID unused) {
     if (!g_gameHwnd || !resolvedMainTid || !g_hGameAssembly || !p_il2cpp_domain_get) {
         Log("[ERROR] Timed out waiting for UnityWndClass / GameAssembly.dll");
         return 1;
+    }
+
+    // Allow Endfield's U8SDK / Gryphlink launch handshake to finish cleanly
+    for (int s = 0; s < 25 && !g_hookDisabled; s++) {
+        TryInstallEffPanelFix();
+        Sleep(100);
+    }
+    if (g_hookDisabled || !IsWindow(g_gameHwnd)) {
+        return 0;
     }
 
     void* domain = NULL;
@@ -2018,6 +2498,77 @@ static DWORD WINAPI InitThread(LPVOID unused) {
         g_methodInternalApplicationQuit = p_il2cpp_class_get_method_from_name(appClass, "Internal_ApplicationQuit", 0);
     }
 
+    // Resolve 3-Layer Force LOD0 Engine classes & methods in the same single pass
+    void* lodGroupClass  = FindClassInAssemblies(asms, asmCount, "UnityEngine", "LODGroup");
+    void* qualityClass   = FindClassInAssemblies(asms, asmCount, "UnityEngine", "QualitySettings");
+    void* cullClass      = FindClassInAssemblies(asms, asmCount, "UnityEngine.HyperGryph", "HGCullingSystem");
+    void* pipeClass      = FindClassInAssemblies(asms, asmCount, "HG.Rendering.Runtime", "HGRenderPipeline");
+    void* artTagsClass   = FindClassInAssemblies(asms, asmCount, "HG.Rendering.Runtime", "ArtTags");
+    void* modelCompClass = FindClassInAssemblies(asms, asmCount, "Beyond.Gameplay.View", "BaseModelComponent");
+    void* viewPartClass  = FindClassInAssemblies(asms, asmCount, "Beyond.Gameplay.View", "BaseModelViewPart");
+    void* npcAvatarClass = FindClassInAssemblies(asms, asmCount, "Beyond.NPC.Avatar", "NPCAvatar");
+    void* crowdCompClass = FindClassInAssemblies(asms, asmCount, "Beyond.NPC", "NPCCrowdEntityComponent");
+    void* crowdLodClass  = FindClassInAssemblies(asms, asmCount, "Beyond.NPC.Lod", "NPCCrowdLOD");
+
+    ResolveCharacterArtTags(artTagsClass);
+
+    if (lodGroupClass) {
+        g_miLodGroupForceLOD = FindMethodInHierarchy(lodGroupClass, "ForceLOD", 1);
+        if (g_miLodGroupForceLOD) {
+            g_fnLodGroupForceLOD = (tLodForceSetLod)((MethodInfoPrefix*)g_miLodGroupForceLOD)->methodPointer;
+        }
+    }
+    if (qualityClass) {
+        g_miQualityGetLodBias = FindMethodInHierarchy(qualityClass, "get_lodBias", 0);
+        g_miQualitySetLodBias = FindMethodInHierarchy(qualityClass, "set_lodBias", 1);
+        g_miQualityGetMaxLod  = FindMethodInHierarchy(qualityClass, "get_maximumLODLevel", 0);
+        g_miQualitySetMaxLod  = FindMethodInHierarchy(qualityClass, "set_maximumLODLevel", 1);
+        if (g_miQualityGetLodBias) g_fnQualityGetLodBias = (tLodStaticGetFloat)((MethodInfoPrefix*)g_miQualityGetLodBias)->methodPointer;
+        if (g_miQualitySetLodBias) g_fnQualitySetLodBias = (tLodStaticSetFloat)((MethodInfoPrefix*)g_miQualitySetLodBias)->methodPointer;
+        if (g_miQualityGetMaxLod)  g_fnQualityGetMaxLod  = (tLodStaticGetInt)((MethodInfoPrefix*)g_miQualityGetMaxLod)->methodPointer;
+        if (g_miQualitySetMaxLod)  g_fnQualitySetMaxLod  = (tLodStaticSetInt)((MethodInfoPrefix*)g_miQualitySetMaxLod)->methodPointer;
+    }
+    if (cullClass) {
+        g_miSetArtTagLODBias = FindMethodInHierarchy(cullClass, "SetArtTagLODBias", 2);
+        g_miSetParentLODBias = FindMethodInHierarchy(cullClass, "set_parentLODBias", 1);
+        if (g_miSetArtTagLODBias) g_fnSetArtTagLODBias = (tLodSetArtTagBias)((MethodInfoPrefix*)g_miSetArtTagLODBias)->methodPointer;
+        if (g_miSetParentLODBias) g_fnSetParentLODBias = (tLodStaticSetFloat)((MethodInfoPrefix*)g_miSetParentLODBias)->methodPointer;
+    }
+    if (pipeClass) {
+        g_miGetCurrentPipeline = FindMethodInHierarchy(pipeClass, "get_currentPipeline", 0);
+        g_miEnableForceLOD0    = FindMethodInHierarchy(pipeClass, "EnableForceLOD0", 0);
+        g_miDisableForceLOD0   = FindMethodInHierarchy(pipeClass, "DisableForceLOD0", 0);
+        g_miRegisterArtTagBias = FindMethodInHierarchy(pipeClass, "RegisterArtTagLODBias", 0);
+        g_miCheckGlobalSetting = FindMethodInHierarchy(pipeClass, "CheckGloablSetting", 0);
+        if (g_miGetCurrentPipeline) g_fnGetCurrentPipeline = (tLodStaticGetObj)((MethodInfoPrefix*)g_miGetCurrentPipeline)->methodPointer;
+        if (g_miEnableForceLOD0)    g_fnEnableForceLOD0    = (tLodVoidInstance)((MethodInfoPrefix*)g_miEnableForceLOD0)->methodPointer;
+        if (g_miDisableForceLOD0)   g_fnDisableForceLOD0   = (tLodVoidInstance)((MethodInfoPrefix*)g_miDisableForceLOD0)->methodPointer;
+    }
+    if (modelCompClass) {
+        g_miModelOnLoaded    = FindMethodInHierarchy(modelCompClass, "OnModelLoaded", 0);
+        g_miModelForceSetLod = FindMethodInHierarchy(modelCompClass, "ForceSetLod", 1);
+    }
+    if (viewPartClass) {
+        g_miPartRecoverVis  = FindMethodInHierarchy(viewPartClass, "_RecoverRenderVisibility", 0);
+        g_miPartForceSetLod = FindMethodInHierarchy(viewPartClass, "ForceSetLod", 1);
+    }
+    if (npcAvatarClass) {
+        g_miNpcSetUpLodCfg    = FindMethodInHierarchy(npcAvatarClass, "SetUpLodConfig", 0);
+        g_miNpcSyncLodSetting = FindMethodInHierarchy(npcAvatarClass, "SyncLodSetting", 1);
+        g_miNpcForceSetLod    = FindMethodInHierarchy(npcAvatarClass, "ForceSetLod", 1);
+    }
+    if (crowdCompClass) {
+        g_miCrowdCompForceSetLod = FindMethodInHierarchy(crowdCompClass, "ForceSetLod", 1);
+    }
+    if (crowdLodClass) {
+        g_miNpcLodGetIsCulled = FindMethodInHierarchy(crowdLodClass, "get_isCulled", 0);
+        g_miNpcLodGetIsLoaded = FindMethodInHierarchy(crowdLodClass, "get_isLoadedModel", 0);
+        g_miCanUpdateCloth    = FindMethodInHierarchy(crowdLodClass, "CanUpdateBeyondCloth", 0);
+        g_miCanUpdateFace     = FindMethodInHierarchy(crowdLodClass, "CanUpdateFace", 0);
+        if (g_miNpcLodGetIsCulled) g_fnNpcLodGetIsCulled = (tLodBoolInstance)((MethodInfoPrefix*)g_miNpcLodGetIsCulled)->methodPointer;
+        if (g_miNpcLodGetIsLoaded) g_fnNpcLodGetIsLoaded = (tLodBoolInstance)((MethodInfoPrefix*)g_miNpcLodGetIsLoaded)->methodPointer;
+    }
+
     if (!g_methodTMPSetText || !g_methodComponentGetGameObject || !g_methodObjectGetName) {
         Log("[ERROR] Missing required methods (set_text=%p, get_gameObject=%p, get_name=%p)",
             g_methodTMPSetText, g_methodComponentGetGameObject, g_methodObjectGetName);
@@ -2026,11 +2577,9 @@ static DWORD WINAPI InitThread(LPVOID unused) {
     }
 
     Log("[IL2CPP] Resolved helpers: m_CachedPtr=+0x%zx m_maxVis=+0x%zx m_propChanged=+0x%zx "
-        "setMaxVis=%p SetAllDirty=%p ForceMesh(2/0)=%p/%p Rebuild=%p CR.set_cull=%p Tr.Find=%p",
+        "SetArtTagLODBias=%p EnableForceLOD0=%p ArtTags=%zu",
         g_offsetCachedPtr, g_offsetMaxVisibleCharacters, g_offsetHavePropertiesChanged,
-        g_methodTMPSetMaxVisibleChars, g_methodSetAllDirty,
-        g_methodForceMeshUpdate2, g_methodForceMeshUpdate0,
-        g_methodRebuild, g_methodCanvasRendererSetCull, g_methodTransformFind);
+        (void*)(uintptr_t)g_fnSetArtTagLODBias, (void*)(uintptr_t)g_fnEnableForceLOD0, g_charArtTagCount);
 
     // Pre-allocate all static constant strings once so runtime never calls il2cpp_string_new
     g_emptyStrHandle        = NewPinnedStaticStrHandle("", &g_cachedEmptyStr);
@@ -2118,7 +2667,32 @@ static DWORD WINAPI InitThread(LPVOID unused) {
         }
     }
 
-    Log("[Ready] All active hooks & pure-Win32 GUI panel armed (marathon-hardened v1.2.2).");
+    // Arm 3-Layer Force LOD0 Hooks (unless legacy standalone EFMI-ForceLOD0.dll is loaded)
+    if (GetModuleHandleW(L"EFMI-ForceLOD0.dll") != NULL) {
+        Log("[WARN] Standalone EFMI-ForceLOD0.dll detected; skipping built-in LOD0 hooks! Please delete EFMI-ForceLOD0.dll.");
+    } else {
+        int lodArmed = 0;
+        lodArmed += InstallLodMethodHook("HGRenderPipeline.CheckGloablSetting",    g_miCheckGlobalSetting,   (void*)(uintptr_t)hkCheckGlobalSetting,   (void**)&g_origCheckGlobalSetting);
+        lodArmed += InstallLodMethodHook("HGRenderPipeline.RegisterArtTagLODBias", g_miRegisterArtTagBias,   (void*)(uintptr_t)hkRegisterArtTagLODBias,(void**)&g_origRegisterArtTagBias);
+        lodArmed += InstallLodMethodHook("BaseModelComponent.OnModelLoaded",       g_miModelOnLoaded,        (void*)(uintptr_t)hkModelOnLoaded,        (void**)&g_origModelOnLoaded);
+        lodArmed += InstallLodMethodHook("BaseModelComponent.ForceSetLod",         g_miModelForceSetLod,     (void*)(uintptr_t)hkModelForceSetLod,     (void**)&g_origModelForceSetLod);
+        lodArmed += InstallLodMethodHook("BaseModelViewPart._RecoverRenderVis",    g_miPartRecoverVis,       (void*)(uintptr_t)hkPartRecoverVis,       (void**)&g_origPartRecoverVis);
+        lodArmed += InstallLodMethodHook("BaseModelViewPart.ForceSetLod",          g_miPartForceSetLod,      (void*)(uintptr_t)hkPartForceSetLod,      (void**)&g_origPartForceSetLod);
+        lodArmed += InstallLodMethodHook("NPCAvatar.SetUpLodConfig",               g_miNpcSetUpLodCfg,       (void*)(uintptr_t)hkNpcSetUpLodCfg,       (void**)&g_origNpcSetUpLodCfg);
+        lodArmed += InstallLodMethodHook("NPCAvatar.SyncLodSetting",               g_miNpcSyncLodSetting,    (void*)(uintptr_t)hkNpcSyncLodSetting,    (void**)&g_origNpcSyncLodSetting);
+        lodArmed += InstallLodMethodHook("NPCAvatar.ForceSetLod",                  g_miNpcForceSetLod,       (void*)(uintptr_t)hkNpcForceSetLod,       (void**)&g_origNpcForceSetLod);
+        lodArmed += InstallLodMethodHook("NPCCrowdEntityComponent.ForceSetLod",    g_miCrowdCompForceSetLod, (void*)(uintptr_t)hkCrowdCompForceSetLod, (void**)&g_origCrowdCompForceSetLod);
+        lodArmed += InstallLodMethodHook("NPCCrowdLOD.CanUpdateBeyondCloth",       g_miCanUpdateCloth,       (void*)(uintptr_t)hkCanUpdateCloth,       (void**)&g_origCanUpdateCloth);
+        lodArmed += InstallLodMethodHook("NPCCrowdLOD.CanUpdateFace",              g_miCanUpdateFace,        (void*)(uintptr_t)hkCanUpdateFace,        (void**)&g_origCanUpdateFace);
+        if (lodArmed > 0) {
+            MemoryBarrier();
+            g_lodHooksArmed = 1;
+            Log("[LOD0] Armed %d Force-LOD0 hooks (initial lod_mode=%d, cloth_face=%d)",
+                lodArmed, (int)g_lodMode, (int)g_keepFarClothFace);
+        }
+    }
+
+    Log("[Ready] All active hooks & unified pure-Win32 GUI panel armed (v1.3.0).");
     return 0;
 }
 
@@ -2126,13 +2700,36 @@ static DWORD WINAPI InitThread(LPVOID unused) {
 // DLL Entry Point
 // ============================================================================
 
+static int IsAllowedHostProcess(void) {
+    wchar_t exePath[MAX_PATH] = {0};
+    if (!GetModuleFileNameW(NULL, exePath, MAX_PATH)) return 0;
+    const wchar_t* base = wcsrchr(exePath, L'\\');
+    if (!base) base = wcsrchr(exePath, L'/');
+    base = base ? (base + 1) : exePath;
+    if (_wcsicmp(base, L"Endfield.exe") == 0) return 1;
+
+    wchar_t selfTest[8] = {0};
+    if (GetEnvironmentVariableW(L"HIDE_UID_SELFTEST", selfTest, 8) > 0 &&
+        wcscmp(selfTest, L"1") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         g_hSelfModule = hModule;
         DisableThreadLibraryCalls(hModule);
 
-        HANDLE hMutex = CreateMutexW(NULL, TRUE, L"Local\\Endfield_HideUID_Lite_InstanceGuard");
+        if (!IsAllowedHostProcess()) {
+            return TRUE;
+        }
+
+        wchar_t mutexName[96] = {0};
+        _snwprintf(mutexName, 95, L"Local\\Endfield_HideUID_InstanceGuard_%lu",
+                   (unsigned long)GetCurrentProcessId());
+        HANDLE hMutex = CreateMutexW(NULL, TRUE, mutexName);
         if (GetLastError() == ERROR_ALREADY_EXISTS) {
             if (hMutex) CloseHandle(hMutex);
             return TRUE;
@@ -2140,6 +2737,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
 
         InitModulePaths(hModule);
         g_tlsReentrySlot = TlsAlloc();
+
+        HMODULE pinned = NULL;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           (LPCWSTR)(uintptr_t)DllMain, &pinned);
+
         HANDLE hThread = CreateThread(NULL, 0, InitThread, NULL, 0, NULL);
         if (hThread) CloseHandle(hThread);
     } else if (reason == DLL_PROCESS_DETACH) {

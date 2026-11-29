@@ -4,10 +4,12 @@
 // ============================================================================
 // Zero DirectX / Zero DXGI / Zero SwapChain / Zero ImGui:
 //   - Physically impossible to touch 3DMigoto's D3D11 hooks or res_width/height
-//   - Independent top-level tool window; coexists side-by-side with EFF's Ins
-//     panel (EFF_ResourceControls) without hooking UnityWndClass WndProc
-//   - Subpixel anti-aliased rounded cards & animated toggle capsules rendered
-//     on CPU into a double-buffered DIBSection + ClearType DrawTextW
+//   - Independent top-level tool window (created hidden until HOME is pressed,
+//     so XXMI Launcher's startup window check is 100% undisturbed)
+//   - Coexists side-by-side with EFF's Ins panel (EFF_ResourceControls) without
+//     hooking UnityWndClass WndProc
+//   - Unified single-page control center for Force LOD0 (3-mode segmented capsule
+//     + distant cloth/face toggle) and 6-channel live UID/Card hider
 // ============================================================================
 
 #include <windows.h>
@@ -20,8 +22,8 @@
 
 #include "ini_config.h"
 
-#define PANEL_BASE_W       430
-#define PANEL_BASE_H       556
+#define PANEL_BASE_W       468
+#define PANEL_BASE_H       696
 #define PANEL_TIMER_ANIM   101
 #define PANEL_ROW_COUNT    6
 
@@ -36,25 +38,32 @@
 #define HIT_HOTKEY_BTN     10
 #define HIT_LANG_BTN       11
 #define HIT_CLOSE_BTN      12
+#define HIT_LOD_SEG_0      20
+#define HIT_LOD_SEG_1      21
+#define HIT_LOD_SEG_2      22
+#define HIT_LOD_CLOTH_ROW  23
+#define HIT_LOD_MODE_ROW   24
 
 typedef void (*tOnPanelConfigChanged)(void);
 
 typedef UINT (WINAPI *tGetDpiForWindow)(HWND hwnd);
 
-static HWND                  g_panelHwnd           = NULL;
-static volatile LONG         g_panelVisible        = 0;
-static int                   g_panelHasCustomPos   = 0;
-static int                   g_hoverId             = HIT_NONE;
-static int                   g_recordingHotkey     = 0;
+static HWND                  g_panelHwnd               = NULL;
+static volatile LONG         g_panelVisible            = 0;
+static int                   g_panelHasCustomPos       = 0;
+static int                   g_hoverId                 = HIT_NONE;
+static int                   g_recordingHotkey         = 0;
 static int                   g_waitKeyReleaseAfterBind = 0;
 static float                 g_knobAnim[PANEL_ROW_COUNT] = { 1.f, 0.f, 1.f, 0.f, 1.f, 1.f };
-static int                   g_animTimerActive     = 0;
+static float                 g_lodSegAnim              = 0.0f; // 0.0 .. 2.0
+static float                 g_lodClothAnim            = 1.0f; // 0.0 .. 1.0
+static int                   g_animTimerActive         = 0;
 
-static SRWLOCK               g_guiCfgLock          = SRWLOCK_INIT;
-static HotkeyChord           g_activeHotkey        = { VK_HOME, 0, 0, 0 };
-static int                   g_uiLang              = 0; // 0 = zh, 1 = en
-static tOnPanelConfigChanged g_onConfigChanged     = NULL;
-static tGetDpiForWindow      g_pGetDpiForWindow    = NULL;
+static SRWLOCK               g_guiCfgLock              = SRWLOCK_INIT;
+static HotkeyChord           g_activeHotkey            = { VK_HOME, 0, 0, 0 };
+static int                   g_uiLang                  = 0; // 0 = zh, 1 = en
+static tOnPanelConfigChanged g_onConfigChanged         = NULL;
+static tGetDpiForWindow      g_pGetDpiForWindow        = NULL;
 
 // Shared atomic flags defined in hide_uid.c
 extern volatile LONG g_uidHidden;
@@ -64,6 +73,8 @@ extern volatile LONG g_menuNameHidden;
 extern volatile LONG g_cardUidHidden;
 extern volatile LONG g_cardNameHidden;
 extern volatile LONG g_fixEffPanel;
+extern volatile LONG g_lodMode;
+extern volatile LONG g_keepFarClothFace;
 extern volatile LONG g_hookDisabled;
 extern HWND          g_gameHwnd;
 
@@ -109,6 +120,13 @@ static void SetRowFlagValue(int idx, int val) {
         case 5: InterlockedExchange(&g_cardNameHidden, v); break;
         default: break;
     }
+}
+
+static int GetClampedLodMode(void) {
+    LONG m = g_lodMode;
+    if (m < LOD_MODE_OFF) return LOD_MODE_OFF;
+    if (m > LOD_MODE_ALL) return LOD_MODE_ALL;
+    return (int)m;
 }
 
 // ============================================================================
@@ -207,24 +225,26 @@ static void DrawHLineAlpha(uint32_t* pixels, int bufW, int bufH,
     }
 }
 
-static void DrawTogglePill(uint32_t* pixels, int bufW, int bufH,
-                           RECT rc, float tAnim, int hovered, UINT dpi) {
+static void DrawTogglePillEx(uint32_t* pixels, int bufW, int bufH,
+                             RECT rc, float tAnim, int hovered, int emeraldAccent, float masterOpacity, UINT dpi) {
     float cx = 0.5f * (float)(rc.left + rc.right);
     float cy = 0.5f * (float)(rc.top + rc.bottom);
     float hw = 0.5f * (float)(rc.right - rc.left);
     float hh = 0.5f * (float)(rc.bottom - rc.top);
 
-    uint32_t offBg     = hovered ? PackRgb(52, 63, 82)  : PackRgb(40, 49, 65);
-    uint32_t onBg      = hovered ? PackRgb(58, 178, 250): PackRgb(42, 156, 232);
+    uint32_t offBg     = hovered ? PackRgb(52, 63, 82)   : PackRgb(40, 49, 65);
+    uint32_t onBg      = emeraldAccent
+                       ? (hovered ? PackRgb(36, 178, 128) : PackRgb(26, 152, 108))
+                       : (hovered ? PackRgb(58, 178, 250) : PackRgb(42, 156, 232));
     uint32_t offBorder = PackRgb(72, 86, 110);
-    uint32_t onBorder  = PackRgb(118, 212, 255);
+    uint32_t onBorder  = emeraldAccent ? PackRgb(96, 232, 180) : PackRgb(118, 212, 255);
 
     uint32_t pillFill   = LerpColor(offBg, onBg, tAnim);
     uint32_t pillBorder = LerpColor(offBorder, onBorder, tAnim);
     float bw = (float)ScalePx(1, dpi);
     if (bw < 1.0f) bw = 1.0f;
 
-    DrawSdfRoundedRect(pixels, bufW, bufH, rc, hh, pillFill, 1.0f, pillBorder, 0.9f, bw);
+    DrawSdfRoundedRect(pixels, bufW, bufH, rc, hh, pillFill, masterOpacity, pillBorder, 0.9f * masterOpacity, bw);
 
     // Knob circle
     float pad = (float)ScalePx(3, dpi);
@@ -246,20 +266,76 @@ static void DrawTogglePill(uint32_t* pixels, int bufW, int bufH,
         for (int x = kx0; x < kx1; x++) {
             float dx = ((float)x + 0.5f) - knobX;
             float dist = sqrtf(dx * dx + dy * dy) - knobR;
-            // Subtle drop shadow / glow
             if (dist > -0.5f && dist < 2.5f) {
                 float glow = (1.0f - (dist + 0.5f) / 3.0f);
                 if (glow > 0.0f) {
-                    uint32_t gCol = tAnim > 0.5f ? PackRgb(180, 235, 255) : PackRgb(10, 14, 20);
-                    BlendPixel(&row[x], gCol, glow * (tAnim > 0.5f ? 0.28f : 0.22f));
+                    uint32_t gCol = tAnim > 0.5f
+                                  ? (emeraldAccent ? PackRgb(150, 245, 205) : PackRgb(180, 235, 255))
+                                  : PackRgb(10, 14, 20);
+                    BlendPixel(&row[x], gCol, glow * (tAnim > 0.5f ? 0.28f : 0.22f) * masterOpacity);
                 }
             }
             float mask = Clamp01(0.5f - dist);
             if (mask > 0.0f) {
-                BlendPixel(&row[x], knobCol, mask);
+                BlendPixel(&row[x], knobCol, mask * masterOpacity);
             }
         }
     }
+}
+
+static void DrawSegmentedLodTrack(uint32_t* pixels, int bufW, int bufH,
+                                  RECT trackRc, const RECT segRc[3],
+                                  float segAnim, int hoverId, UINT dpi) {
+    float bw = (float)ScalePx(1, dpi);
+    if (bw < 1.0f) bw = 1.0f;
+    float trackRad = (float)ScalePx(8, dpi);
+
+    // 1. Sunken dark capsule track
+    DrawSdfRoundedRect(pixels, bufW, bufH, trackRc, trackRad,
+                       PackRgb(15, 20, 29), 1.0f,
+                       PackRgb(52, 66, 90), 0.95f, bw);
+
+    // 2. Subtle hover highlight for non-selected segment
+    for (int i = 0; i < 3; i++) {
+        if (hoverId == (HIT_LOD_SEG_0 + i)) {
+            DrawSdfRoundedRect(pixels, bufW, bufH, segRc[i], (float)ScalePx(6, dpi),
+                               PackRgb(38, 50, 70), 0.55f, 0, 0.0f, 0.0f);
+        }
+    }
+
+    // 3. Smoothly sliding active indicator thumb (0.0 = Off, 1.0 = Char, 2.0 = All)
+    float pos = segAnim;
+    if (pos < 0.0f) pos = 0.0f;
+    if (pos > 2.0f) pos = 2.0f;
+
+    float w0 = (float)(segRc[0].right - segRc[0].left);
+    float xStart = (float)segRc[0].left + pos * (float)(segRc[1].left - segRc[0].left);
+    RECT thumbRc = {
+        (LONG)(xStart + 0.5f),
+        segRc[0].top,
+        (LONG)(xStart + w0 + 0.5f),
+        segRc[0].bottom
+    };
+
+    uint32_t colOff  = PackRgb(54, 68, 92);
+    uint32_t colChar = PackRgb(22, 148, 106);
+    uint32_t colAll  = PackRgb(188, 122, 20);
+
+    uint32_t brdOff  = PackRgb(104, 126, 160);
+    uint32_t brdChar = PackRgb(80, 232, 176);
+    uint32_t brdAll  = PackRgb(252, 208, 88);
+
+    uint32_t thumbFill, thumbBorder;
+    if (pos <= 1.0f) {
+        thumbFill   = LerpColor(colOff, colChar, pos);
+        thumbBorder = LerpColor(brdOff, brdChar, pos);
+    } else {
+        thumbFill   = LerpColor(colChar, colAll, pos - 1.0f);
+        thumbBorder = LerpColor(brdChar, brdAll, pos - 1.0f);
+    }
+
+    DrawSdfRoundedRect(pixels, bufW, bufH, thumbRc, (float)ScalePx(6, dpi),
+                       thumbFill, 1.0f, thumbBorder, 0.95f, bw);
 }
 
 // ============================================================================
@@ -273,13 +349,26 @@ typedef struct PanelLayout {
     RECT header;
     RECT btnLang;
     RECT btnClose;
+
+    // Featured top Force LOD0 card
+    RECT secLodLabel;
+    RECT lodCard;
+    RECT lodModeRow;
+    RECT lodSegTrack;
+    RECT lodSeg[3];
+    RECT lodClothRow;
+    RECT lodClothPill;
+
+    // 3 UID / Menu / Card sections (2 rows each)
     RECT secLabel[3];
     RECT card[3];
     RECT row[PANEL_ROW_COUNT];
     RECT pill[PANEL_ROW_COUNT];
+
     RECT hotkeyCard;
     RECT btnHotkey;
-    RECT footer;
+    RECT footer1;
+    RECT footer2;
 } PanelLayout;
 
 static void ComputePanelLayout(HWND hwnd, PanelLayout* L) {
@@ -305,12 +394,57 @@ static void ComputePanelLayout(HWND hwnd, PanelLayout* L) {
 
     const int cardLeft  = ScalePx(16, dpi);
     const int cardRight = L->w - ScalePx(16, dpi);
-    const int rowH      = ScalePx(50, dpi);
     const int pillW     = ScalePx(44, dpi);
     const int pillH     = ScalePx(24, dpi);
 
-    const int secTopY[3]  = { 72, 204, 336 };
-    const int cardTopY[3] = { 94, 226, 358 };
+    // Featured LOD0 Section (y = 70 .. 196)
+    const int lodRowH = ScalePx(52, dpi);
+    L->secLodLabel.left   = ScalePx(22, dpi);
+    L->secLodLabel.top    = ScalePx(70, dpi);
+    L->secLodLabel.right  = cardRight;
+    L->secLodLabel.bottom = ScalePx(88, dpi);
+
+    L->lodCard.left   = cardLeft;
+    L->lodCard.top    = ScalePx(92, dpi);
+    L->lodCard.right  = cardRight;
+    L->lodCard.bottom = L->lodCard.top + lodRowH * 2;
+
+    L->lodModeRow.left   = cardLeft;
+    L->lodModeRow.right  = cardRight;
+    L->lodModeRow.top    = L->lodCard.top;
+    L->lodModeRow.bottom = L->lodCard.top + lodRowH;
+
+    const int trackW = ScalePx(177, dpi);
+    const int trackH = ScalePx(28, dpi);
+    const int padSeg = ScalePx(2, dpi);
+    L->lodSegTrack.right  = cardRight - ScalePx(14, dpi);
+    L->lodSegTrack.left   = L->lodSegTrack.right - trackW;
+    L->lodSegTrack.top    = L->lodModeRow.top + (lodRowH - trackH) / 2;
+    L->lodSegTrack.bottom = L->lodSegTrack.top + trackH;
+
+    int innerW = (L->lodSegTrack.right - L->lodSegTrack.left) - padSeg * 2;
+    int segW   = innerW / 3;
+    for (int i = 0; i < 3; i++) {
+        L->lodSeg[i].left   = L->lodSegTrack.left + padSeg + i * segW;
+        L->lodSeg[i].right  = (i == 2) ? (L->lodSegTrack.right - padSeg) : (L->lodSeg[i].left + segW);
+        L->lodSeg[i].top    = L->lodSegTrack.top + padSeg;
+        L->lodSeg[i].bottom = L->lodSegTrack.bottom - padSeg;
+    }
+
+    L->lodClothRow.left   = cardLeft;
+    L->lodClothRow.right  = cardRight;
+    L->lodClothRow.top    = L->lodModeRow.bottom;
+    L->lodClothRow.bottom = L->lodCard.bottom;
+
+    L->lodClothPill.right  = cardRight - ScalePx(16, dpi);
+    L->lodClothPill.left   = L->lodClothPill.right - pillW;
+    L->lodClothPill.top    = L->lodClothRow.top + (lodRowH - pillH) / 2;
+    L->lodClothPill.bottom = L->lodClothPill.top + pillH;
+
+    // 3 UID Sections (each card = 2 * 48px = 96px)
+    const int uidRowH     = ScalePx(48, dpi);
+    const int secTopY[3]  = { 206, 332, 458 };
+    const int cardTopY[3] = { 226, 352, 478 };
 
     for (int s = 0; s < 3; s++) {
         L->secLabel[s].left   = ScalePx(22, dpi);
@@ -321,44 +455,54 @@ static void ComputePanelLayout(HWND hwnd, PanelLayout* L) {
         L->card[s].left   = cardLeft;
         L->card[s].top    = ScalePx(cardTopY[s], dpi);
         L->card[s].right  = cardRight;
-        L->card[s].bottom = L->card[s].top + rowH * 2;
+        L->card[s].bottom = L->card[s].top + uidRowH * 2;
 
         for (int r = 0; r < 2; r++) {
             int idx = s * 2 + r;
             L->row[idx].left   = cardLeft;
             L->row[idx].right  = cardRight;
-            L->row[idx].top    = L->card[s].top + r * rowH;
-            L->row[idx].bottom = L->row[idx].top + rowH;
+            L->row[idx].top    = L->card[s].top + r * uidRowH;
+            L->row[idx].bottom = L->row[idx].top + uidRowH;
 
             L->pill[idx].right  = cardRight - ScalePx(16, dpi);
             L->pill[idx].left   = L->pill[idx].right - pillW;
-            L->pill[idx].top    = L->row[idx].top + (rowH - pillH) / 2;
+            L->pill[idx].top    = L->row[idx].top + (uidRowH - pillH) / 2;
             L->pill[idx].bottom = L->pill[idx].top + pillH;
         }
     }
 
     L->hotkeyCard.left   = cardLeft;
     L->hotkeyCard.right  = cardRight;
-    L->hotkeyCard.top    = ScalePx(472, dpi);
-    L->hotkeyCard.bottom = ScalePx(518, dpi);
+    L->hotkeyCard.top    = ScalePx(588, dpi);
+    L->hotkeyCard.bottom = ScalePx(634, dpi);
 
     L->btnHotkey.right  = cardRight - ScalePx(14, dpi);
     L->btnHotkey.left   = L->btnHotkey.right - ScalePx(150, dpi);
-    L->btnHotkey.top    = ScalePx(481, dpi);
-    L->btnHotkey.bottom = ScalePx(509, dpi);
+    L->btnHotkey.top    = ScalePx(597, dpi);
+    L->btnHotkey.bottom = ScalePx(625, dpi);
 
-    L->footer.left   = cardLeft;
-    L->footer.right  = cardRight;
-    L->footer.top    = ScalePx(525, dpi);
-    L->footer.bottom = ScalePx(549, dpi);
+    L->footer1.left   = cardLeft;
+    L->footer1.right  = cardRight;
+    L->footer1.top    = ScalePx(642, dpi);
+    L->footer1.bottom = ScalePx(662, dpi);
+
+    L->footer2.left   = cardLeft;
+    L->footer2.right  = cardRight;
+    L->footer2.top    = ScalePx(663, dpi);
+    L->footer2.bottom = ScalePx(683, dpi);
 }
 
 static int HitTestControls(const PanelLayout* L, POINT pt) {
-    if (PtInRect(&L->btnClose, pt))  return HIT_CLOSE_BTN;
-    if (PtInRect(&L->btnLang, pt))   return HIT_LANG_BTN;
-    if (PtInRect(&L->btnHotkey, pt)) return HIT_HOTKEY_BTN;
+    if (PtInRect(&L->btnClose, pt))     return HIT_CLOSE_BTN;
+    if (PtInRect(&L->btnLang, pt))      return HIT_LANG_BTN;
+    if (PtInRect(&L->btnHotkey, pt))    return HIT_HOTKEY_BTN;
+    for (int i = 0; i < 3; i++) {
+        if (PtInRect(&L->lodSeg[i], pt)) return HIT_LOD_SEG_0 + i;
+    }
+    if (PtInRect(&L->lodModeRow, pt))   return HIT_LOD_MODE_ROW;
+    if (PtInRect(&L->lodClothRow, pt))  return HIT_LOD_CLOTH_ROW;
     for (int i = 0; i < PANEL_ROW_COUNT; i++) {
-        if (PtInRect(&L->row[i], pt)) return HIT_ROW_0 + i;
+        if (PtInRect(&L->row[i], pt))    return HIT_ROW_0 + i;
     }
     return HIT_NONE;
 }
@@ -425,6 +569,30 @@ static const wchar_t* const kSecTitlesEn[3] = {
     L"PROFILE & FRIEND CARD"
 };
 
+static const wchar_t* const kLodSegZh[3] = {
+    L"\u5173\u95ED",
+    L"\u89D2\u8272",
+    L"\u5168\u666F"
+};
+
+static const wchar_t* const kLodSegEn[3] = {
+    L"Off",
+    L"Char",
+    L"All"
+};
+
+static const wchar_t* const kLodDescZh[3] = {
+    L"\u5DF2\u5173\u95ED \u00B7 \u6E38\u620F\u9ED8\u8BA4\u8DDD\u79BB\u964D\u7EA7",
+    L"\u4EC5\u89D2\u8272/\u5E72\u5458/\u6B66\u5668 LOD0 \u00B7 \u573A\u666F\u6B63\u5E38\u5E27\u7387",
+    L"\u89D2\u8272 + \u5168\u666F\u5C71\u77F3\u8349\u6728\u5EFA\u7B51\u8D85\u6E05 LOD0"
+};
+
+static const wchar_t* const kLodDescEn[3] = {
+    L"Disabled \u00B7 Vanilla distance LOD",
+    L"Char/NPC/Weapons \u00B7 Normal FPS",
+    L"Characters + Entire World LOD0"
+};
+
 // ============================================================================
 // Rendering
 // ============================================================================
@@ -447,6 +615,8 @@ static void RenderPanelToDib(const PanelLayout* L, HDC memDc, uint32_t* pixels) 
     const float hw = 0.5f * (float)L->w;
     const float hh = 0.5f * (float)L->h;
 
+    int curLodMode = GetClampedLodMode();
+
     // 1. Background vertical gradient
     for (int y = 0; y < L->h; y++) {
         float ty = (float)y / (float)(L->h > 1 ? L->h - 1 : 1);
@@ -455,9 +625,7 @@ static void RenderPanelToDib(const PanelLayout* L, HDC memDc, uint32_t* pixels) 
         for (int x = 0; x < L->w; x++) row[x] = bg;
     }
 
-    // 2. Endfield top accent bar (cyan -> gold-white), strictly clipped to the
-    //    concentric inner rounded boundary (d + borderW <= 0) so ZERO cyan pixels
-    //    can ever bleed past the rounded corners or clash with the outer border!
+    // 2. Endfield top accent bar (cyan -> emerald -> gold-white), strictly clipped
     int accentTop = (int)(borderW + 0.5f);
     int accentH   = ScalePx(3, L->dpi);
     if (accentH < 2) accentH = 2;
@@ -470,19 +638,17 @@ static void RenderPanelToDib(const PanelLayout* L, HDC memDc, uint32_t* pixels) 
         for (int x = 0; x < L->w; x++) {
             float d = SdfRoundedBox((float)x + 0.5f, py, cx, cy, hw, hh, outerRad);
             float innerMask = Clamp01(0.5f - (d + borderW));
-            // Smoothly mask top & bottom edges of the accent strip as well
             float vTopMask = Clamp01(py - borderW + 0.5f);
             float vBotMask = Clamp01((float)accentEnd - py + 0.5f);
             float mask = innerMask * vTopMask * vBotMask;
             if (mask > 0.0f) {
                 float tx = (float)x / (float)(L->w > 1 ? L->w - 1 : 1);
-                uint32_t accentCol = LerpColor(PackRgb(46, 172, 248), PackRgb(242, 210, 92), tx * 0.65f);
+                uint32_t accentCol = LerpColor(PackRgb(46, 182, 246), PackRgb(242, 210, 92), tx * 0.68f);
                 BlendPixel(&row[x], accentCol, mask);
             }
         }
     }
 
-    // Header separator (clipped safely inside outer border)
     int sepPad = (int)(borderW + 1.0f);
     DrawHLineAlpha(pixels, L->w, L->h, sepPad, L->w - sepPad, L->header.bottom, PackRgb(45, 56, 76), 0.85f);
 
@@ -496,8 +662,48 @@ static void RenderPanelToDib(const PanelLayout* L, HDC memDc, uint32_t* pixels) 
                        g_hoverId == HIT_CLOSE_BTN ? PackRgb(196, 58, 66) : PackRgb(28, 36, 50), 1.0f,
                        g_hoverId == HIT_CLOSE_BTN ? PackRgb(235, 100, 108) : PackRgb(64, 80, 106), 0.9f, 1.0f);
 
-    // 3. Three section cards + hover highlights + toggle pills
+    // 3. Featured Force LOD0 Card
     float cardRad = (float)ScalePx(10, L->dpi);
+    uint32_t lodCardBorder = (curLodMode == LOD_MODE_CHARACTER) ? PackRgb(46, 128, 104)
+                           : (curLodMode == LOD_MODE_ALL)       ? PackRgb(142, 106, 44)
+                           : PackRgb(46, 60, 82);
+    DrawSdfRoundedRect(pixels, L->w, L->h, L->lodCard, cardRad,
+                       PackRgb(24, 33, 47), 1.0f,
+                       lodCardBorder, 0.95f, 1.0f);
+
+    if (g_hoverId == HIT_LOD_MODE_ROW) {
+        RECT hrc = L->lodModeRow;
+        hrc.left   += ScalePx(3, L->dpi);
+        hrc.right  -= ScalePx(3, L->dpi);
+        hrc.top    += ScalePx(2, L->dpi);
+        hrc.bottom -= ScalePx(2, L->dpi);
+        DrawSdfRoundedRect(pixels, L->w, L->h, hrc, (float)ScalePx(7, L->dpi),
+                           PackRgb(38, 52, 72), 0.45f, 0, 0.0f, 0.0f);
+    }
+    if (g_hoverId == HIT_LOD_CLOTH_ROW) {
+        RECT hrc = L->lodClothRow;
+        hrc.left   += ScalePx(3, L->dpi);
+        hrc.right  -= ScalePx(3, L->dpi);
+        hrc.top    += ScalePx(2, L->dpi);
+        hrc.bottom -= ScalePx(2, L->dpi);
+        DrawSdfRoundedRect(pixels, L->w, L->h, hrc, (float)ScalePx(7, L->dpi),
+                           PackRgb(42, 55, 76), 0.55f, 0, 0.0f, 0.0f);
+    }
+
+    DrawSegmentedLodTrack(pixels, L->w, L->h, L->lodSegTrack, L->lodSeg,
+                          g_lodSegAnim, g_hoverId, L->dpi);
+
+    float clothOpacity = (curLodMode != LOD_MODE_OFF) ? 1.0f : 0.58f;
+    DrawTogglePillEx(pixels, L->w, L->h, L->lodClothPill, g_lodClothAnim,
+                     g_hoverId == HIT_LOD_CLOTH_ROW, 1, clothOpacity, L->dpi);
+
+    DrawHLineAlpha(pixels, L->w, L->h,
+                   L->lodCard.left + ScalePx(14, L->dpi),
+                   L->lodCard.right - ScalePx(14, L->dpi),
+                   L->lodModeRow.bottom,
+                   PackRgb(42, 53, 72), 0.85f);
+
+    // 4. Three UID section cards + hover highlights + toggle pills
     for (int s = 0; s < 3; s++) {
         DrawSdfRoundedRect(pixels, L->w, L->h, L->card[s], cardRad,
                            PackRgb(25, 32, 45), 1.0f,
@@ -514,11 +720,10 @@ static void RenderPanelToDib(const PanelLayout* L, HDC memDc, uint32_t* pixels) 
                 DrawSdfRoundedRect(pixels, L->w, L->h, hrc, (float)ScalePx(7, L->dpi),
                                    PackRgb(42, 55, 76), 0.55f, 0, 0.0f, 0.0f);
             }
-            DrawTogglePill(pixels, L->w, L->h, L->pill[idx], g_knobAnim[idx],
-                           g_hoverId == HIT_ROW_0 + idx, L->dpi);
+            DrawTogglePillEx(pixels, L->w, L->h, L->pill[idx], g_knobAnim[idx],
+                             g_hoverId == HIT_ROW_0 + idx, 0, 1.0f, L->dpi);
         }
 
-        // Row divider inside card
         DrawHLineAlpha(pixels, L->w, L->h,
                        L->card[s].left + ScalePx(14, L->dpi),
                        L->card[s].right - ScalePx(14, L->dpi),
@@ -526,7 +731,7 @@ static void RenderPanelToDib(const PanelLayout* L, HDC memDc, uint32_t* pixels) 
                        PackRgb(42, 53, 72), 0.85f);
     }
 
-    // 4. Hotkey card & recorder button
+    // 5. Hotkey card & recorder button
     DrawSdfRoundedRect(pixels, L->w, L->h, L->hotkeyCard, cardRad,
                        PackRgb(25, 32, 45), 1.0f,
                        PackRgb(44, 56, 76), 0.95f, 1.0f);
@@ -538,14 +743,14 @@ static void RenderPanelToDib(const PanelLayout* L, HDC memDc, uint32_t* pixels) 
     DrawSdfRoundedRect(pixels, L->w, L->h, L->btnHotkey, (float)ScalePx(7, L->dpi),
                        hkFill, 1.0f, hkBorder, 0.95f, 1.0f);
 
-    // 5. Crisp unbroken outer rounded frame
+    // 6. Crisp unbroken outer rounded frame
     RECT fullRc = { 0, 0, L->w, L->h };
     DrawSdfRoundedRect(pixels, L->w, L->h, fullRc, outerRad,
                        0, 0.0f, PackRgb(58, 74, 100), 0.92f, borderW);
 
     GdiFlush();
 
-    // 6. ClearType Typography Pass
+    // 7. ClearType Typography Pass
     SetBkMode(memDc, TRANSPARENT);
     int en = (g_uiLang == 1);
 
@@ -562,14 +767,15 @@ static void RenderPanelToDib(const PanelLayout* L, HDC memDc, uint32_t* pixels) 
     RECT rcTitle = { ScalePx(20, L->dpi), ScalePx(12, L->dpi), L->btnLang.left - ScalePx(8, L->dpi), ScalePx(35, L->dpi) };
     SetTextColor(memDc, RGB(240, 245, 252));
     DrawTextW(memDc,
-              en ? L"Hide UID Control Panel" : L"UID \u9690\u85CF\u63A7\u5236\u9762\u677F",
+              en ? L"EFF \u00B7 EFMI Control Panel" : L"EFF \u00B7 EFMI \u517C\u5BB9\u4E0E\u589E\u5F3A\u9762\u677F",
               -1, &rcTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(memDc, fSub);
     RECT rcSub = { ScalePx(20, L->dpi), ScalePx(36, L->dpi), L->btnLang.left - ScalePx(8, L->dpi), ScalePx(54, L->dpi) };
-    SetTextColor(memDc, RGB(114, 168, 214));
+    SetTextColor(memDc, RGB(114, 176, 218));
     DrawTextW(memDc,
-              en ? L"EFF \u00B7 EFMI Coexistence Bridge v1.2.2" : L"EFF \u00B7 EFMI \u517C\u5BB9\u6865\u63A5\u63D2\u4EF6 v1.2.2",
+              en ? L"DX11 Coexistence \u00B7 UID Hider \u00B7 Force LOD0  v1.3.0"
+                 : L"DX11 \u5171\u5B58\u6865\u63A5 \u00B7 UID \u9690\u85CF \u00B7 \u9AD8\u6A21 LOD0 \u9501\u5B9A  v1.3.0",
               -1, &rcSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Lang & Close button labels
@@ -582,7 +788,76 @@ static void RenderPanelToDib(const PanelLayout* L, HDC memDc, uint32_t* pixels) 
     DrawTextW(memDc, L"\u00D7", -1, (LPRECT)&L->btnClose,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    // Section headers & rows
+    // Featured Force LOD0 Section Copy
+    SelectObject(memDc, fSec);
+    SetTextColor(memDc, curLodMode == LOD_MODE_ALL ? RGB(246, 198, 92) : RGB(94, 214, 174));
+    DrawTextW(memDc,
+              en ? L"FORCE HIGH-POLY LOD0 (DX11)" : L"\u8FDC\u8DDD\u9AD8\u6A21\u9501\u5B9A (FORCE LOD0 \u00B7 DX11)",
+              -1, (LPRECT)&L->secLodLabel, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    RECT rLodMain = {
+        L->lodModeRow.left + ScalePx(16, L->dpi),
+        L->lodModeRow.top + ScalePx(8, L->dpi),
+        L->lodSegTrack.left - ScalePx(10, L->dpi),
+        L->lodModeRow.top + ScalePx(29, L->dpi)
+    };
+    RECT rLodDesc = {
+        L->lodModeRow.left + ScalePx(16, L->dpi),
+        L->lodModeRow.top + ScalePx(29, L->dpi),
+        L->lodSegTrack.left - ScalePx(10, L->dpi),
+        L->lodModeRow.bottom - ScalePx(5, L->dpi)
+    };
+    SelectObject(memDc, fRowMain);
+    SetTextColor(memDc, RGB(236, 242, 250));
+    DrawTextW(memDc,
+              en ? L"LOD0 Lock Mode" : L"\u9AD8\u6A21 LOD0 \u9501\u5B9A\u6A21\u5F0F",
+              -1, &rLodMain, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    SelectObject(memDc, fRowDesc);
+    COLORREF lodDescCol = (curLodMode == LOD_MODE_CHARACTER) ? RGB(108, 224, 180)
+                        : (curLodMode == LOD_MODE_ALL)       ? RGB(246, 202, 102)
+                        : RGB(132, 148, 172);
+    SetTextColor(memDc, lodDescCol);
+    DrawTextW(memDc,
+              en ? kLodDescEn[curLodMode] : kLodDescZh[curLodMode],
+              -1, &rLodDesc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+    // 3-segment capsule labels
+    SelectObject(memDc, fBtn);
+    for (int i = 0; i < 3; i++) {
+        int active = (curLodMode == i);
+        SetTextColor(memDc, active ? RGB(250, 253, 255) : RGB(148, 164, 188));
+        DrawTextW(memDc, en ? kLodSegEn[i] : kLodSegZh[i],
+                  -1, (LPRECT)&L->lodSeg[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    // Distant Cloth & Face Row
+    RECT rClothMain = {
+        L->lodClothRow.left + ScalePx(16, L->dpi),
+        L->lodClothRow.top + ScalePx(8, L->dpi),
+        L->lodClothPill.left - ScalePx(12, L->dpi),
+        L->lodClothRow.top + ScalePx(29, L->dpi)
+    };
+    RECT rClothDesc = {
+        L->lodClothRow.left + ScalePx(16, L->dpi),
+        L->lodClothRow.top + ScalePx(29, L->dpi),
+        L->lodClothPill.left - ScalePx(12, L->dpi),
+        L->lodClothRow.bottom - ScalePx(5, L->dpi)
+    };
+    SelectObject(memDc, fRowMain);
+    SetTextColor(memDc, curLodMode != LOD_MODE_OFF ? RGB(232, 238, 248) : RGB(164, 176, 194));
+    DrawTextW(memDc,
+              en ? L"Distant Cloth & Face" : L"\u8FDC\u8DDD\u7269\u7406\u4E0E\u8868\u60C5\u5E38\u9A7B",
+              -1, &rClothMain, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    SelectObject(memDc, fRowDesc);
+    SetTextColor(memDc, curLodMode != LOD_MODE_OFF ? RGB(132, 148, 172) : RGB(108, 122, 144));
+    DrawTextW(memDc,
+              en ? L"Keep far NPC cloth physics & expressions"
+                 : L"\u4FDD\u6301\u8FDC\u5904\u5E72\u5458\u53D1\u4E1D\u88D9\u6446\u7269\u7406\u4E0E\u7728\u773C\u8868\u60C5",
+              -1, &rClothDesc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    // 3 UID Section headers & rows
     for (int s = 0; s < 3; s++) {
         SelectObject(memDc, fSec);
         SetTextColor(memDc, RGB(122, 146, 178));
@@ -593,15 +868,15 @@ static void RenderPanelToDib(const PanelLayout* L, HDC memDc, uint32_t* pixels) 
             int idx = s * 2 + r;
             RECT rMain = {
                 L->row[idx].left + ScalePx(16, L->dpi),
-                L->row[idx].top + ScalePx(7, L->dpi),
+                L->row[idx].top + ScalePx(6, L->dpi),
                 L->pill[idx].left - ScalePx(12, L->dpi),
-                L->row[idx].top + ScalePx(28, L->dpi)
+                L->row[idx].top + ScalePx(27, L->dpi)
             };
             RECT rDesc = {
                 L->row[idx].left + ScalePx(16, L->dpi),
-                L->row[idx].top + ScalePx(28, L->dpi),
+                L->row[idx].top + ScalePx(27, L->dpi),
                 L->pill[idx].left - ScalePx(12, L->dpi),
-                L->row[idx].bottom - ScalePx(5, L->dpi)
+                L->row[idx].bottom - ScalePx(4, L->dpi)
             };
 
             SelectObject(memDc, fRowMain);
@@ -648,19 +923,23 @@ static void RenderPanelToDib(const PanelLayout* L, HDC memDc, uint32_t* pixels) 
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    // Footer status
+    // Footer status lines
     SelectObject(memDc, fRowDesc);
-    SetTextColor(memDc, RGB(112, 128, 152));
+    SetTextColor(memDc, RGB(124, 140, 166));
     DrawTextW(memDc,
-              en ? L"Changes apply live & auto-save to hide_uid.ini \u00B7 Esc to close"
-                 : L"\u5F00\u5173\u5B9E\u65F6\u751F\u6548\u5E76\u81EA\u52A8\u4FDD\u5B58\u81F3 hide_uid.ini \u00B7 \u6309 Esc \u6536\u8D77",
-              -1, (LPRECT)&L->footer, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+              en ? L"All changes apply live in 1 frame & save to hide_uid.ini \u00B7 Esc to close"
+                 : L"\u6240\u6709\u8BBE\u7F6E 1 \u5E27\u5B9E\u65F6\u751F\u6548\u5E76\u81EA\u52A8\u4FDD\u5B58\u81F3 hide_uid.ini \u00B7 \u6309 Esc \u6536\u8D77",
+              -1, (LPRECT)&L->footer1, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    SetTextColor(memDc, g_fixEffPanel ? RGB(88, 178, 162) : RGB(112, 128, 152));
+    DrawTextW(memDc,
+              en ? L"EFF Ins panel isolation & 3DMigoto resolution guard active"
+                 : L"EFF Ins \u9762\u677F\u9632\u5D29\u4E0E 3DMigoto \u5206\u8FA8\u7387\u4FDD\u62A4\u5DF2\u6FC0\u6D3B",
+              -1, (LPRECT)&L->footer2, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     GdiFlush();
 
-    // 7. Premultiplied Alpha Finalization for ULW_ALPHA (true transparent anti-aliased
-    //    rounded corners on BOTH Windows 10 and Windows 11, while preserving 100% opaque
-    //    ClearType glyph RGB in the interior!)
+    // 8. Premultiplied Alpha Finalization for ULW_ALPHA
     int cornerZone = (int)(outerRad + 3.0f);
     for (int y = 0; y < L->h; y++) {
         uint32_t* row = pixels + (size_t)y * (size_t)L->w;
@@ -762,8 +1041,6 @@ static void PresentLayeredPanel(HWND hwnd) {
 static void ApplyDwmWindowStyle(HWND hwnd) {
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
-    // Disable DWM rectangular/8dip frame so our ULW_ALPHA analytical SDF rounded
-    // corners render identically on both Windows 10 and Windows 11 with zero border clash!
     DWORD cornerPref = 1; /* DWMWCP_DONOTROUND */
     DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &cornerPref, sizeof(cornerPref));
     COLORREF noneBorder = 0xFFFFFFFEu; /* DWMWA_COLOR_NONE */
@@ -774,6 +1051,8 @@ static void SyncKnobTargetsImmediate(void) {
     for (int i = 0; i < PANEL_ROW_COUNT; i++) {
         g_knobAnim[i] = GetRowFlagValue(i) ? 1.0f : 0.0f;
     }
+    g_lodSegAnim   = (float)GetClampedLodMode();
+    g_lodClothAnim = g_keepFarClothFace ? 1.0f : 0.0f;
 }
 
 static void StartKnobAnimTimer(HWND hwnd) {
@@ -852,7 +1131,6 @@ static void SetPanelVisible(HWND hwnd, int visible) {
         InterlockedExchange(&g_panelVisible, 0);
         ShowWindow(hwnd, SW_HIDE);
 
-        // Return focus smoothly to EFF's Ins panel if open, otherwise to Endfield
         HWND effWnd = FindWindowW(L"EFF_ResourceControls", NULL);
         if (effWnd && IsWindowVisible(effWnd)) {
             DWORD effPid = 0;
@@ -914,9 +1192,9 @@ static LRESULT CALLBACK HideUidPanelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
 
         case WM_MOUSEMOVE: {
             TRACKMOUSEEVENT tme;
-            tme.cbSize    = sizeof(tme);
-            tme.dwFlags   = TME_LEAVE;
-            tme.hwndTrack = hwnd;
+            tme.cbSize      = sizeof(tme);
+            tme.dwFlags     = TME_LEAVE;
+            tme.hwndTrack   = hwnd;
             tme.dwHoverTime = 0;
             TrackMouseEvent(&tme);
 
@@ -959,6 +1237,38 @@ static LRESULT CALLBACK HideUidPanelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
             }
             if (hit == HIT_HOTKEY_BTN) {
                 g_recordingHotkey = !g_recordingHotkey;
+                PresentLayeredPanel(hwnd);
+                return 0;
+            }
+            if (hit >= HIT_LOD_SEG_0 && hit <= HIT_LOD_SEG_2) {
+                g_recordingHotkey = 0;
+                int nextMode = hit - HIT_LOD_SEG_0;
+                if (GetClampedLodMode() != nextMode) {
+                    InterlockedExchange(&g_lodMode, (LONG)nextMode);
+                    NotifyAndPersistGuiChanges();
+                    StartKnobAnimTimer(hwnd);
+                    PresentLayeredPanel(hwnd);
+                }
+                return 0;
+            }
+            if (hit == HIT_LOD_MODE_ROW) {
+                g_recordingHotkey = 0;
+                int cur = GetClampedLodMode();
+                int nextMode = (cur == LOD_MODE_CHARACTER) ? LOD_MODE_ALL
+                             : (cur == LOD_MODE_ALL)       ? LOD_MODE_OFF
+                             : LOD_MODE_CHARACTER;
+                InterlockedExchange(&g_lodMode, (LONG)nextMode);
+                NotifyAndPersistGuiChanges();
+                StartKnobAnimTimer(hwnd);
+                PresentLayeredPanel(hwnd);
+                return 0;
+            }
+            if (hit == HIT_LOD_CLOTH_ROW) {
+                g_recordingHotkey = 0;
+                LONG nextCloth = g_keepFarClothFace ? 0 : 1;
+                InterlockedExchange(&g_keepFarClothFace, nextCloth);
+                NotifyAndPersistGuiChanges();
+                StartKnobAnimTimer(hwnd);
                 PresentLayeredPanel(hwnd);
                 return 0;
             }
@@ -1025,6 +1335,26 @@ static LRESULT CALLBACK HideUidPanelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
                         moving = 1;
                     } else {
                         g_knobAnim[i] = target;
+                    }
+                }
+                {
+                    float segTarget = (float)GetClampedLodMode();
+                    float segDiff   = segTarget - g_lodSegAnim;
+                    if (fabsf(segDiff) > 0.015f) {
+                        g_lodSegAnim += segDiff * 0.36f;
+                        moving = 1;
+                    } else {
+                        g_lodSegAnim = segTarget;
+                    }
+                }
+                {
+                    float clothTarget = g_keepFarClothFace ? 1.0f : 0.0f;
+                    float clothDiff   = clothTarget - g_lodClothAnim;
+                    if (fabsf(clothDiff) > 0.015f) {
+                        g_lodClothAnim += clothDiff * 0.34f;
+                        moving = 1;
+                    } else {
+                        g_lodClothAnim = clothTarget;
                     }
                 }
                 PresentLayeredPanel(hwnd);
@@ -1102,10 +1432,11 @@ static DWORD WINAPI GuiPanelThread(LPVOID unused) {
     int initW = ScalePx(PANEL_BASE_W, initDpi);
     int initH = ScalePx(PANEL_BASE_H, initDpi);
 
+    // Created WITHOUT WS_VISIBLE so XXMI Launcher's startup window check is 100% untouched!
     HWND hwnd = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         wc.lpszClassName,
-        L"Hide UID Control Panel",
+        L"EFF EFMI Control Panel",
         WS_POPUP,
         100, 100, initW, initH,
         NULL, NULL, wc.hInstance, NULL);
@@ -1130,7 +1461,6 @@ static DWORD WINAPI GuiPanelThread(LPVOID unused) {
             DispatchMessageW(&msg);
         }
 
-        // Auto-hide if game window is minimized or destroyed
         if (g_panelVisible && g_gameHwnd) {
             if (!IsWindow(g_gameHwnd)) {
                 SetPanelVisible(hwnd, 0);
@@ -1139,12 +1469,10 @@ static DWORD WINAPI GuiPanelThread(LPVOID unused) {
             if (IsIconic(g_gameHwnd)) {
                 SetPanelVisible(hwnd, 0);
             } else if (GetForegroundWindow() == hwnd) {
-                // Keep mouse cursor free while user interacts with our panel
                 ClipCursor(NULL);
             }
         }
 
-        // Edge-triggered hotkey detection (only when game or our panel is foreground)
         HotkeyChord hk;
         AcquireSRWLockShared(&g_guiCfgLock);
         hk = g_activeHotkey;
@@ -1159,7 +1487,8 @@ static DWORD WINAPI GuiPanelThread(LPVOID unused) {
                 prevDown = down;
             } else {
                 if (down && !prevDown && g_gameHwnd && IsWindow(g_gameHwnd) &&
-                    !IsIconic(g_gameHwnd) && IsOurProcessForeground()) {
+                    IsWindowVisible(g_gameHwnd) && !IsIconic(g_gameHwnd) &&
+                    IsOurProcessForeground()) {
                     SetPanelVisible(hwnd, !g_panelVisible);
                 }
                 prevDown = down;
@@ -1188,15 +1517,17 @@ static void InitGuiPanelState(const HideUidConfig* cfg, tOnPanelConfigChanged on
 }
 
 static void SnapshotGuiPanelConfig(HideUidConfig* outCfg) {
-    outCfg->hide_uid       = g_uidHidden ? 1 : 0;
-    outCfg->hide_ping      = g_pingHidden ? 1 : 0;
-    outCfg->hide_menu_uid  = g_menuUidHidden ? 1 : 0;
-    outCfg->hide_menu_name = g_menuNameHidden ? 1 : 0;
-    outCfg->hide_card_uid  = g_cardUidHidden ? 1 : 0;
-    outCfg->hide_card_name = g_cardNameHidden ? 1 : 0;
-    outCfg->fix_eff_panel  = g_fixEffPanel ? 1 : 0;
+    outCfg->hide_uid            = g_uidHidden ? 1 : 0;
+    outCfg->hide_ping           = g_pingHidden ? 1 : 0;
+    outCfg->hide_menu_uid       = g_menuUidHidden ? 1 : 0;
+    outCfg->hide_menu_name      = g_menuNameHidden ? 1 : 0;
+    outCfg->hide_card_uid       = g_cardUidHidden ? 1 : 0;
+    outCfg->hide_card_name      = g_cardNameHidden ? 1 : 0;
+    outCfg->fix_eff_panel       = g_fixEffPanel ? 1 : 0;
+    outCfg->lod_mode            = GetClampedLodMode();
+    outCfg->keep_far_cloth_face = g_keepFarClothFace ? 1 : 0;
     AcquireSRWLockShared(&g_guiCfgLock);
-    outCfg->toggle_key     = g_activeHotkey;
+    outCfg->toggle_key          = g_activeHotkey;
     ReleaseSRWLockShared(&g_guiCfgLock);
-    outCfg->language       = g_uiLang;
+    outCfg->language            = g_uiLang;
 }
